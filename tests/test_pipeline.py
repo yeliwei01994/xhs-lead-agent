@@ -161,3 +161,108 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(store.list_leads(), json.loads((self.dir / "leads.json").read_text(encoding="utf8")))
         with (self.dir / "leads.csv").open(encoding="utf-8-sig", newline="") as stream:
             self.assertEqual(len(list(csv.DictReader(stream))), 4)
+
+    def test_chrome_js_permission(self):
+        import subprocess
+        mac = MacVisionProvider(self.cfg)
+        error = subprocess.CalledProcessError(1, "osascript", stderr="JavaScript through AppleScript is turned off")
+        with patch.object(mac, "_apple", side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, "显示 -> 开发者 -> 允许 Apple Events 中的 JavaScript"):
+                mac._js("return true")
+
+    def mac_stub(self):
+        mac = MacVisionProvider(self.cfg)
+        mac._guard = Mock(return_value=([], str(self.dir / "screen.png")))
+        mac._check_focus = Mock()
+        mac._apple = Mock(return_value="123")
+        mac._open = Mock()
+        mac._run = Mock()
+        mac._swift = Mock()
+        mac._click = Mock(return_value=True)
+        mac._js = Mock()
+        mac.cfg.update(modes=["discover"], discover_channels=["推荐"], scroll_delay_range_sec=[0, 0])
+        return mac
+
+    def test_feed_multiple_screens(self):
+        mac = self.mac_stub()
+        base = "https://www.xiaohongshu.com/"
+        first = base + "explore/" + "a"*24 + "?xsec_token=abc"
+        second = base + "search_result/" + "b"*24
+        mac._url = Mock(side_effect=[first, second])
+        mac._read_note = Mock(side_effect=lambda nid, title, link, source: link)
+        mac._js.side_effect = [
+            [[base + "user/profile/" + "c"*24, "头像"], [first, "标题"]],
+            dict(bottom=False, x=400, y=300), [[first, "重复"], [second, "次屏"]], dict(bottom=True)]
+        self.assertEqual(list(mac.discover_notes()), [first, second])
+        mac._swift.assert_called_once_with("mac_input", "scroll", -4, 400, 300)
+        self.assertEqual(mac._open.call_count, 3)
+
+    def test_comment_scroll(self):
+        mac = self.mac_stub()
+        one = dict(body="正文", author="作者", comments=[["1", "甲", "第一条"]])
+        two = dict(comments=[["2", "乙", "第二条"]])
+        mac._js.side_effect = [one, True, two, True, two]
+        note = mac._read_note("a"*24, "标题", "url", "推荐")
+        self.assertEqual([c.content for c in note.comments], ["第一条", "第二条"])
+        self.assertEqual((note.body, note.author), ("正文", "作者"))
+
+    @patch("xhs_agent.mac_vision.time.sleep")
+    def test_comment_tab(self, sleep):
+        mac = self.mac_stub()
+        lead = Mock(note_id="a"*24, note_url="https://www.xiaohongshu.com/explore/" + "a"*24)
+        mac._url = Mock(return_value=lead.note_url)
+        mac._js.side_effect = [True, True, "", True, "草稿", "clicked", ""]
+        mac.post_comment(lead, "草稿")
+        mac._open.assert_called_once_with(lead.note_url)
+        mac._run.assert_called_once_with("pbcopy", stdin="草稿")
+        self.assertIn("make new tab", mac._apple.call_args_list[0].args[0])
+        self.assertIn("close (tab id 123", mac._apple.call_args.args[0])
+        mac._js.side_effect = [True, True, "错误草稿"]
+        with self.assertRaisesRegex(RuntimeError, "不一致"):
+            mac.post_comment(lead, "草稿")
+        self.assertIn("close (tab id 123", mac._apple.call_args.args[0])
+        # Send click ignored (editor still retains draft or modified non-empty text) must raise.
+        mac._js.side_effect = [True, True, "草稿", "clicked", "草稿", "草稿", "草稿"]
+        with self.assertRaisesRegex(RuntimeError, "未清空"):
+            mac.post_comment(lead, "草稿")
+        mac._js.side_effect = [True, True, "草稿", "clicked", "草稿(未发出)", "草稿(未发出)", "草稿(未发出)"]
+        with self.assertRaisesRegex(RuntimeError, "未清空"):
+            mac.post_comment(lead, "草稿")
+        self.assertIn("close (tab id 123", mac._apple.call_args.args[0])
+
+    def test_dm_no_entry(self):
+        mac = self.mac_stub()
+        lead = Mock(note_id="a"*24, note_url="https://www.xiaohongshu.com/explore/" + "a"*24, matched_comment="")
+        mac._url = Mock(return_value=lead.note_url)
+        mac._js.side_effect = [{"status": "not_found", "href": None}, False]
+        with self.assertRaisesRegex(RuntimeError, "网页版当前账号无私信入口，已保留话术至看板") as error:
+            mac.send_dm(lead, "甲", "你好")
+        self.assertNotIsInstance(error.exception, RiskPauseError)
+        self.assertIn("close (tab id 123", mac._apple.call_args.args[0])
+        # When matched_comment is set and commenter is not in DOM, refuse to fall back to author profile.
+        comment_lead = Mock(note_id="a"*24, note_url=lead.note_url, matched_comment="求稳定API")
+        mac._js.side_effect = [{"status": "comment_not_found", "href": None}]
+        with self.assertRaisesRegex(RuntimeError, "无法唯一确认目标评论者主页"):
+            mac.send_dm(comment_lead, "甲", "你好")
+
+    @patch("xhs_agent.mac_vision.time.sleep")
+    def test_scroll_feed_native_error_tolerated(self, sleep):
+        import subprocess
+        mac = self.mac_stub()
+        mac._js.return_value = dict(bottom=False, x=-50, y=300)
+        mac._swift.side_effect = subprocess.CalledProcessError(2, "mac_input")
+        self.assertTrue(mac._scroll_feed())
+
+    def test_contact_during_discovery(self):
+        self.cfg["deepseek"]["batch_size"] = 1
+        events = []
+
+        def scan():
+            yield from self.notes
+            events.append("done")
+
+        with patch.object(MockVisionProvider, "discover_notes", side_effect=scan), \
+             patch.object(OutreachExecutor, "execute", side_effect=lambda lead: events.append(lead.intent_level) or []):
+            LeadAgentRunner(self.cfg).run()
+        self.assertLess(events.index("high"), events.index("done"))
+        self.assertEqual(events.count("high"), 3)

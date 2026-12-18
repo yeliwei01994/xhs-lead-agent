@@ -15,6 +15,7 @@
 ## 快速上手（macOS 真实运行）
 
 1. 将整个 `xhs-lead-agent` 文件夹复制到 Mac，先在 Mac 版 **Google Chrome** 中登录小红书网页版（`https://www.xiaohongshu.com`）。
+   在 Chrome 前台时，从 Mac 顶部系统菜单栏开启「显示 -> 开发者 -> 允许 Apple Events 中的 JavaScript」。此选项不在 Chrome 设置页。
 2. 在 macOS「系统设置 -> 隐私与安全性」中，为你的终端应用（Terminal / iTerm2）开启：
    - **屏幕录制**（用于截屏与 Apple Vision 识字）
    - **辅助功能**（用于自动滚动、点击与粘贴回复）

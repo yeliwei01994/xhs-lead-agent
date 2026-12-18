@@ -74,7 +74,12 @@ class LeadAgentRunner:
                 pf = cfg["prefilter"]
                 batch_size = ds["batch_size"]
                 pending_batch = []
-                evaluated_leads = []
+                seen_ids = set()
+                deferred = []
+
+                def contact(lead):
+                    for act in executor.execute(lead):
+                        print(f"[触达] {act.channel} -> {act.status} ({act.detail or 'ok'})", flush=True)
 
                 def process_batch():
                     nonlocal found, status, reason
@@ -91,7 +96,12 @@ class LeadAgentRunner:
                             found += 1
                             print(f"[命中] {lead.intent_level} 意向（{lead.demand_type}）：{lead.note_title[:24]}", flush=True)
                         store.mark_note_seen(notes[lead.note_id])
-                        evaluated_leads.append(lead)
+                        seen_ids.add(lead.note_id)
+                        if lead.is_target and not budget.tripped:
+                            if lead.intent_level == "high":
+                                contact(lead)
+                            else:
+                                deferred.append(lead)
                     if budget.tripped:
                         status, reason = "budget_stopped", budget.trip_reason
 
@@ -116,21 +126,16 @@ class LeadAgentRunner:
                         store.mark_note_seen(note)
                 process_batch()
                 if not budget.tripped:
+                    for lead in deferred:
+                        contact(lead)
                     # Also pick up any previously saved high-intent leads that haven't been contacted yet.
                     from .models import LeadResult
-                    seen_ids = {l.note_id for l in evaluated_leads}
                     for row in store.list_leads():
                         if not row["is_target"] or row["note_id"] in seen_ids:
                             continue
                         if all(store.has_outreach_for_note(row["note_id"], ch) for ch in cfg["outreach"]["channels"]):
                             continue
-                        evaluated_leads.append(LeadResult(**row))
-                        seen_ids.add(row["note_id"])
-                    print(f"[开始触达] 扫描完成，共待处理 {len(evaluated_leads)} 条线索，准备自动评论/私信...", flush=True)
-                    for lead in evaluated_leads:
-                        actions = executor.execute(lead)
-                        for act in actions:
-                            print(f"[触达] {act.channel} -> {act.status} ({act.detail or 'ok'})", flush=True)
+                        contact(LeadResult(**row))
             except BudgetStop as exc:
                 status, reason = "budget_stopped", str(exc)
             except RiskPauseError as exc:

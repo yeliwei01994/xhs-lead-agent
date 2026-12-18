@@ -27,6 +27,8 @@
     ],
     "discover_channels": ["科技数码"],
     "max_notes_per_run": 20,
+    "max_feed_scrolls_per_term": 5,
+    "max_comment_scrolls": 3,
     "max_comments_per_note": 25,
     "scroll_delay_range_sec": [1.8, 4.2],
     "note_dwell_range_sec": [3.0, 6.5]

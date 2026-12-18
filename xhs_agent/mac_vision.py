@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from abc import ABC, abstractmethod
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -77,12 +78,13 @@ class MacVisionProvider(VisionProvider):
         ]
         self.folder = ROOT / config["storage"]["screenshot_dir"]
         self.planner = fallback_planner
+        self._tab_id = None
 
     def _run(self, *args, stdin=None):
         if sys.platform != "darwin":
             raise RuntimeError("真实视觉仅支持 macOS")
         return subprocess.run(args, input=stdin, text=True, encoding="utf8", check=True,
-                              stdout=subprocess.PIPE, timeout=90).stdout.strip()
+                              stderr=subprocess.PIPE, stdout=subprocess.PIPE, timeout=90).stdout.strip()
 
     def _swift(self, name, *args):
         binary = ROOT / "scripts/bin" / name
@@ -123,6 +125,11 @@ class MacVisionProvider(VisionProvider):
         if front != "Google Chrome" or not url.startswith("https://www.xiaohongshu.com/"):
             raise RuntimeError("请将小红书置于主屏 Chrome 前台")
 
+        if self._tab_id is not None:
+            active = self._apple('tell application "Google Chrome" to get id of active tab of front window')
+            if int(active) != self._tab_id:
+                raise RuntimeError("临时标签页已切换，已中止操作")
+
     def _open(self, url):
         if not url.startswith("https://www.xiaohongshu.com/"):
             raise ValueError("无效笔记链接")
@@ -133,7 +140,9 @@ class MacVisionProvider(VisionProvider):
             'end tell'
         )
         time.sleep(0.6)
-        self._apple('tell application "Google Chrome" to set URL of active tab of front window to ' + json.dumps(url))
+        target = f"tab id {self._tab_id}" if self._tab_id is not None else "active tab"
+        self._apple(f'tell application "Google Chrome" to set URL of {target} of front window to '
+                    + json.dumps(url, ensure_ascii=False))
         time.sleep(random.uniform(*self.cfg["note_dwell_range_sec"]))
         self._check_focus()
         self._guard()
@@ -202,143 +211,310 @@ class MacVisionProvider(VisionProvider):
                     if not self._click([term]):
                         print(f"[提示] 未找到频道“{term}”，直接浏览当前发现页", flush=True)
 
-                blocks, feed_path = self._guard(keep=True)
-                width, height, points = self._image_scale(feed_path)
-                Path(feed_path).unlink(missing_ok=True)
-
-                # Pick likely post title blocks inside the main feed area (skip top nav & left sidebar).
-                raw_candidates = [
-                    b for b in blocks
-                    if b.x >= width * 0.14 and b.y >= height * 0.16
-                    and len(b.text.strip()) >= 6 and b.confidence >= 0.60
-                ]
-                raw_candidates.sort(key=lambda b: (b.y, b.x))
-                candidates = []
-                for b in raw_candidates:
-                    if any(abs(b.x - prev.x) < width * 0.12 and abs(b.y - prev.y) < height * 0.08 for prev in candidates):
-                        continue
-                    candidates.append(b)
-                print(f"[识别] 当前屏发现 {len(candidates)} 个候选帖子卡片", flush=True)
-
-                consecutive_nav_failures = 0
-                for title in candidates:
-                    print(f"[进帖] 点击卡片：{title.text[:28]}", flush=True)
-                    old_tabs = int(self._apple('tell application "Google Chrome" to count of tabs of front window'))
-                    self._click_point(*title.center(), width, points)
-                    time.sleep(random.uniform(*self.cfg["note_dwell_range_sec"]))
-                    page, path = self._guard(keep=True)
+                limit = self.cfg.get("max_feed_scrolls_per_term", 5)
+                stale = 0
+                for turn in range(limit + 1):
                     self._check_focus()
-                    new_tabs = int(self._apple('tell application "Google Chrome" to count of tabs of front window'))
-                    link = self._url()
-                    match = re.fullmatch(r"/(?:explore|search_result)/([a-f0-9]{24})", urlsplit(link).path)
-                    if not match:
-                        Path(path).unlink(missing_ok=True)
-                        if new_tabs > old_tabs:
-                            # Clicked an author name or link that opened a new tab; close it and stay on feed.
-                            self._apple('tell application "Google Chrome" to close active tab of front window')
-                            time.sleep(0.6)
-                            continue
-                        consecutive_nav_failures += 1
-                        self._apple('tell application "System Events" to key code 53')
-                        time.sleep(0.8)
-                        self._guard()
-                        if consecutive_nav_failures >= 5:
-                            raise RiskPauseError("连续点击帖子未进入详情页，疑似存在图形验证或弹窗阻挡")
-                        continue
-                    consecutive_nav_failures = 0
-                    nid = match[1]
-                    if nid not in seen:
-                        seen.add(nid)
-                        # Extract right-hand detail panel (title + body + comments).
-                        panel = sorted(
-                            [b for b in page if b.x >= width * 0.42 and b.y >= height * 0.08 and b.text.strip()],
-                            key=lambda b: (b.y, b.x),
-                        )
-                        if not panel:
-                            panel = sorted([b for b in page if b.text.strip()], key=lambda b: (b.y, b.x))
-                        split = next((i for i, b in enumerate(panel) if "评论" in b.text), len(panel))
-                        body_lines = [b.text.strip() for b in panel[:split]]
-                        tail = panel[split + 1:]
-                        comments = [
-                            CommentItem(str(i), a.text.strip(), b.text.strip())
-                            for i, (a, b) in enumerate(zip(tail[::2], tail[1::2]))
-                        ]
-                        author = body_lines[0] if body_lines else ""
-                        note_title = title.text.strip()
-                        body_text = "\n".join(body_lines)
-                        print(f"[抓取] 已读取帖子 {nid[:8]}（正文 {len(body_text)} 字，评论 {len(comments)} 条）", flush=True)
-                        yield NoteItem(
-                            nid, note_title, body_text, author, f"{mode}:{term}",
-                            link, path, comments[:self.cfg["max_comments_per_note"]]
-                        )
-                    else:
-                        Path(path).unlink(missing_ok=True)
-                    if len(seen) >= self.cfg["max_notes_per_run"]:
-                        return
                     self._guard()
-                    self._check_focus()
-                    self._apple('tell application "System Events" to key code 53')
-                    time.sleep(1.0)
+                    cards = self._js(r"""
+                        return Array.from(document.querySelectorAll('a[href]'))
+                          .filter(a => a.origin === location.origin &&
+                            /^\/(explore|search_result)\/[a-f0-9]{24}$/i.test(a.pathname))
+                          .map(a => [a.href, a.closest('section,.note-item')?.querySelector('.title')?.innerText
+                              || a.innerText || a.querySelector('img')?.alt || ''])
+                    """)
+                    fresh = {}
+                    for link, title in cards:
+                        nid = self._note_id(link)
+                        if nid and nid not in seen and (nid not in fresh or "xsec_token=" in link):
+                            fresh[nid] = link, title
+                    stale = 0 if fresh else stale + 1
+                    for nid, (link, title) in fresh.items():
+                        seen.add(nid)
+                        with self._temporary_tab(link):
+                            if self._note_id(self._url()) != nid:
+                                continue
+                            note = self._read_note(nid, title, link, f"{mode}:{term}")
+                        yield note
+                        if len(seen) >= self.cfg["max_notes_per_run"]:
+                            return
+                    if stale >= 2 or turn == limit or not self._scroll_feed():
+                        break
 
-    def _send(self, lead, message, user=None):
-        print(f"[自动{'私信' if user else '评论'}] 打开帖子 {lead.note_id[:8]}：{lead.note_title[:20]}", flush=True)
-        self._open(lead.note_url)
-        blocks, _ = self._guard()
-        if lead.note_id not in urlsplit(self._url()).path:
-            raise RuntimeError("无法确认笔记 URL")
-        if user:
-            if not self._click([user]) or not self._click(["私信"]):
-                raise RuntimeError("无法定位私信入口")
-            dm_url = self._url()
-            dm_path = urlsplit(dm_url).path.lower()
-            if dm_url == lead.note_url or not any(seg in dm_path for seg in ("/im", "/chat", "/message", "/user/")):
-                raise RuntimeError("无法确认已进入私信对话页")
-            dm_blocks, _ = self._guard()
-            max_y = max((b.y + b.h for b in dm_blocks), default=1.0)
-            header_users = [b for b in dm_blocks if user in b.text.strip() and b.y <= max_y * 0.25]
-            if not header_users:
-                raise RuntimeError("无法在私信顶栏确认收件人")
-        if not self._click(["发送消息", "输入消息"] if user else ["说点什么...", "说点什么…", "说点什么"]):
-            raise RuntimeError("无法确认输入框")
-        self._guard()
+    @staticmethod
+    def _note_id(link):
+        url = urlsplit(link)
+        match = re.fullmatch(r"/(?:explore|search_result)/([a-fA-F0-9]{24})", url.path)
+        if match and link.startswith("https://www.xiaohongshu.com/"):
+            return match[1]
+
+    def _js(self, script):
+        code = "JSON.stringify((()=>{\n" + script + "\n})())"
+        try:
+            raw = self._apple('tell application "Google Chrome" to execute active tab of front window javascript '
+                              + json.dumps(code, ensure_ascii=False))
+        except subprocess.CalledProcessError as exc:
+            error = str(exc.stderr or exc.output or exc)
+            if any(t in error.lower() for t in ("applescript is turned off", "javascript through applescript",
+                                                 "javascript from apple events", "允许 apple events", "通过 applescript")):
+                raise RuntimeError("请在 Mac 顶部菜单栏开启「显示 -> 开发者 -> 允许 Apple Events 中的 JavaScript」") from exc
+            raise
+        return json.loads(raw)
+
+    @contextmanager
+    def _temporary_tab(self, url):
+        if not url.startswith("https://www.xiaohongshu.com/"):
+            raise ValueError("无效链接")
+        tab = int(self._apple('''tell application "Google Chrome"
+            activate
+            if (count of windows) = 0 then make new window
+            tell front window
+                set t to make new tab at end of tabs
+                set active tab index to count of tabs
+                return id of t
+            end tell
+        end tell'''))
+        self._tab_id = tab
+        try:
+            self._open(url)
+            yield
+        finally:
+            self._tab_id = None
+            self._apple(f'''tell application "Google Chrome"
+                repeat with w in windows
+                    if exists (tab id {tab} of w) then
+                        close (tab id {tab} of w)
+                        exit repeat
+                    end if
+                end repeat
+            end tell''')
+
+    def _scroll_feed(self):
         self._check_focus()
-        # Clear any existing draft before pasting to avoid appending to stale text.
-        self._apple('tell application "System Events" to keystroke "a" using command down')
-        self._apple('tell application "System Events" to key code 51')
-        self._run("pbcopy", stdin=message)
         self._guard()
+        state = self._js("""
+            let el = document.querySelector('.note-item, .feeds-container, a[href*="/explore/"]')
+            while (el && !(el.scrollHeight > el.clientHeight && /auto|scroll/.test(getComputedStyle(el).overflowY)))
+                el = el.parentElement
+            el = el || document.scrollingElement
+            const r = el === document.scrollingElement ? {left:0,top:0} : el.getBoundingClientRect()
+            const x = r.left + el.clientWidth/2, y = r.top + el.clientHeight/2
+            const bottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2
+            el.scrollBy(0, el.clientHeight * .7)
+            return {bottom, x: Math.round(screenX + x), y: Math.round(screenY + outerHeight - innerHeight + y)}
+        """)
+        if state["bottom"]:
+            return False
+        self._check_focus()
+        try:
+            self._swift("mac_input", "scroll", -4, state["x"], state["y"])
+        except subprocess.CalledProcessError:
+            pass
+        time.sleep(random.uniform(*self.cfg["scroll_delay_range_sec"]))
+        return True
+
+    def _read_note(self, nid, title, link, source):
+        comments = {}
+        author = body = ""
+        limit = self.cfg.get("max_comment_scrolls", 3)
+        for turn in range(limit + 1):
+            self._check_focus()
+            blocks, path = self._guard(keep=True)
+            data = self._js("""
+                const root = document.querySelector('#noteContainer,.note-container,.note-detail-mask') || document
+                const text = (el, sel) => el.querySelector(sel)?.innerText.trim() || ''
+                return {title:text(root,'#detail-title,.note-content .title'),
+                    body:text(root,'#detail-desc,.note-content .desc'),
+                    author:text(root,'.author-wrapper .name,.author-container .name,.note-author .name'),
+                    comments:Array.from(root.querySelectorAll('.comment-item')).map(c =>
+                        [c.id,text(c,'.author .name,.author a,.user-name'),text(c,'.content,.comment-content')])}
+            """) or {}
+            title = data.get("title") or title
+            author = data.get("author") or author
+            body = data.get("body") or body
+            before = len(comments)
+            for cid, name, content in data.get("comments", []):
+                if content:
+                    comments[cid or (name, content)] = CommentItem(cid or str(len(comments)), name, content)
+            if turn == limit or (turn and len(comments) == before) or len(comments) >= self.cfg["max_comments_per_note"]:
+                break
+            if not self._js("""
+                let el = document.querySelector('.comments-container,.comments-list,.comment-item,.note-scroller')
+                while (el && !(el.scrollHeight > el.clientHeight && /auto|scroll/.test(getComputedStyle(el).overflowY)))
+                    el = el.parentElement
+                if (!el || el.scrollTop + el.clientHeight >= el.scrollHeight - 2) return false
+                el.scrollBy(0, el.clientHeight * .9)
+                return true
+            """):
+                break
+            Path(path).unlink(missing_ok=True)
+            time.sleep(random.uniform(*self.cfg["scroll_delay_range_sec"]))
+        if not body and not comments:
+            width, height, _ = self._image_scale(path)
+            panel = sorted((b for b in blocks if b.x >= width*.42 and b.y >= height*.08 and b.text.strip()),
+                           key=lambda b: (b.y, b.x))
+            split = next((i for i, b in enumerate(panel) if "评论" in b.text), len(panel))
+            body = "\n".join(b.text.strip() for b in panel[:split])
+            author = author or (panel[0].text.strip() if split else "")
+            tail = panel[split+1:]
+            for i, (a, b) in enumerate(zip(tail[::2], tail[1::2])):
+                comments[i] = CommentItem(str(i), a.text.strip(), b.text.strip())
+        return NoteItem(nid, title, body, author, source, link, path,
+                        list(comments.values())[:self.cfg["max_comments_per_note"]])
+
+    def _verify_note(self, lead):
+        self._check_focus()
+        if self._note_id(self._url()) != lead.note_id:
+            raise RuntimeError("无法确认笔记 URL")
+
+    def _verify_recipient(self, user):
+        self._guard()
+        ok = self._js("const user = " + json.dumps(user, ensure_ascii=False) + """
+            const headers = [...document.querySelectorAll('.chat-header,.im-header,.conversation-header,header,[class*="chat"][class*="header"],[class*="im"][class*="header"]')]
+                .filter(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden')
+            if (!headers.length) return false
+            return headers.some(h => [...h.querySelectorAll('a,span,div,p,h1,h2,h3')].some(e => e.innerText.trim() === user) || h.innerText.trim() === user)
+        """)
+        if not ok:
+            raise RuntimeError("无法在私信顶栏确认收件人")
+
+    def _compose(self, lead, message, user=None):
+        self._check_focus()
+        self._guard()
+        visible = """
+            const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
+        """
+        editor = visible + """
+            const fields = [...document.querySelectorAll('#content-textarea,[contenteditable="true"],textarea')]
+                .filter(e => visible(e) && !e.disabled && !e.readOnly && !e.closest('.search-input,.search-box'))
+            const field = fields.find(e => e.id === 'content-textarea') ||
+                (fields.length === 1 ? fields[0] : null)
+        """
+        if not user:
+            self._js(editor + """
+                if (!field) document.querySelector('.chat-wrapper .input-box,.engage-bar .input-box')?.click()
+                if (!field) [...document.querySelectorAll('span,p,div[role="textbox"]')]
+                    .find(e => visible(e) && /^说点什么[.…]*$/.test(e.innerText.trim()))?.click()
+                return true
+            """)
+            time.sleep(.4)
+        if not self._js(editor + """
+            if (!field) return false
+            field.focus()
+            if (document.activeElement !== field) return false
+            if ('value' in field) field.value = ''
+            else field.textContent = ''
+            field.dispatchEvent(new Event('input',{bubbles:true}))
+            return true
+        """):
+            raise RuntimeError("无法确认输入框")
+        self._run("pbcopy", stdin=message)
         self._check_focus()
         self._apple('tell application "System Events" to keystroke "v" using command down')
         time.sleep(.6)
-        focused_val = ""
-        try:
-            focused_val = self._apple(
-                'tell application "System Events" to tell process "Google Chrome" to get value of attribute "AXValue" of (value of attribute "AXFocusedUIElement")'
-            ).strip()
-        except Exception:
-            focused_val = ""
-        if focused_val:
-            if focused_val != message.strip():
-                raise RuntimeError("输入框内容与待发草稿不一致，已中止发送")
-        else:
-            page, _ = self._guard()
-            page_text = "".join(b.text for b in page)
-            if message.strip()[:8] not in page_text:
-                raise RuntimeError("未在输入框检测到已粘贴的草稿内容，已中止发送")
-        if not user and lead.note_id not in urlsplit(self._url()).path:
-            raise RuntimeError("评论页面已跳转，已中止发送")
+        read = editor + """
+            if (!field || document.activeElement !== field) return null
+            return (field.value ?? field.innerText).trim()
+        """
+        value = self._js(read)
+        if value == "":
+            self._js(editor + "const draft = " + json.dumps(message, ensure_ascii=False) + """
+                if (!field || document.activeElement !== field) return false
+                if ('value' in field) field.value = draft
+                else field.textContent = draft
+                field.dispatchEvent(new InputEvent('input',{bubbles:true,data:draft,inputType:'insertText'}))
+                return true
+            """)
+            time.sleep(.3)
+            value = self._js(read)
+        if not message.strip() or value != message.strip():
+            raise RuntimeError("输入框内容与待发草稿不一致，已中止发送")
         if user:
-            cur_dm_blocks, _ = self._guard()
-            max_y = max((b.y + b.h for b in cur_dm_blocks), default=1.0)
-            if not any(user in b.text.strip() and b.y <= max_y * 0.25 for b in cur_dm_blocks):
-                raise RuntimeError("发送前复核失败：当前私信顶栏不再是目标收件人")
-        if not self._click(["发送"]):
+            self._verify_recipient(user)
+        else:
+            self._verify_note(lead)
+        self._guard()
+        self._check_focus()
+        result = self._js(editor + "const expected = " + json.dumps(message.strip(), ensure_ascii=False) + """
+            if (field && (field.value ?? field.innerText).trim() !== expected) return 'invalid'
+            if (!field || document.activeElement !== field) return 'invalid'
+            const buttons = [...document.querySelectorAll('button,[role="button"],.send,.send-btn')]
+                .filter(e => visible(e) && e.innerText.trim() === '发送')
+            if (!buttons.length) return 'missing'
+            const b = buttons[0]
+            if (buttons.length !== 1 || b.disabled || b.matches('.disabled,[aria-disabled=true]') ||
+                getComputedStyle(b).pointerEvents === 'none') return 'invalid'
+            b.click()
+            return 'clicked'
+        """)
+        if result != "clicked" and not (result == "missing" and self._click(["发送"])):
             raise RuntimeError("无法确认发送按钮")
-        print(f"[发送成功] {'私信 ' + user if user else '评论'}：{message[:24]}", flush=True)
+        cleared = False
+        for _ in range(3):
+            time.sleep(0.8)
+            remaining = self._js(editor + """
+                if (!field) return ''
+                return (field.value ?? field.innerText).trim()
+            """)
+            if remaining == "":
+                cleared = True
+                break
+        if not cleared:
+            raise RuntimeError("点击发送后输入框未清空，无法确认已成功提交")
         self._guard()
 
     def post_comment(self, lead, message):
-        self._send(lead, message)
+        with self._temporary_tab(lead.note_url):
+            self._verify_note(lead)
+            self._compose(lead, message)
 
     def send_dm(self, lead, user, message):
-        self._send(lead, message, user)
+        with self._temporary_tab(lead.note_url):
+            self._verify_note(lead)
+            matched_comment = (getattr(lead, "matched_comment", "") or "").strip()
+            profile = self._js(
+                "const user = " + json.dumps(user, ensure_ascii=False) + ";\n"
+                "const snippet = " + json.dumps(matched_comment[:12], ensure_ascii=False) + ";\n"
+                """
+                const pickUnique = links => {
+                    const valid = links.filter(a => a && a.origin === location.origin && a.innerText.trim() === user)
+                    return new Set(valid.map(a => a.pathname)).size === 1 ? valid[0].href : null
+                }
+                if (snippet) {
+                    const items = [...document.querySelectorAll('.comment-item')]
+                        .filter(c => (c.innerText || '').includes(snippet))
+                    if (!items.length) return {status: 'comment_not_found', href: null}
+                    const links = items.flatMap(c => [...c.querySelectorAll('a[href*="/user/profile/"]')])
+                    const href = pickUnique(links)
+                    return href ? {status: 'ok', href} : {status: 'ambiguous', href: null}
+                }
+                const links = [...document.querySelectorAll('a[href*="/user/profile/"]')]
+                const href = pickUnique(links)
+                return href ? {status: 'ok', href} : {status: 'not_found', href: null}
+                """
+            ) or {}
+            if profile.get("status") in ("comment_not_found", "ambiguous"):
+                raise RuntimeError("当前页面无法唯一确认目标评论者主页，已取消私信并保留话术至看板")
+            href = profile.get("href")
+            if href:
+                self._open(href)
+                if urlsplit(self._url()).path != urlsplit(href).path:
+                    raise RuntimeError("无法确认目标用户主页")
+            if not self._js("const user = " + json.dumps(user, ensure_ascii=False) + """
+                const root = location.pathname.startsWith('/user/profile/') ? document :
+                    [...document.querySelectorAll('.author-wrapper,.author-container,.comment-item')]
+                        .find(e => e.querySelector('a[href*="/user/profile/"]')?.innerText.trim() === user)
+                if (!root) return false
+                const b = [...root.querySelectorAll('button,a,span,div[role="button"],.message-btn')]
+                    .find(e => e.getClientRects().length && !e.disabled && e.innerText.trim() === '私信')
+                if (!b) return false
+                const a = b.closest('a')
+                if (a) a.target = '_self'
+                b.click()
+                return true
+            """):
+                raise RuntimeError("网页版当前账号无私信入口，已保留话术至看板")
+            time.sleep(1.5)
+            self._check_focus()
+            self._verify_recipient(user)
+            self._compose(lead, message, user)
