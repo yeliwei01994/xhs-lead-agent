@@ -237,7 +237,7 @@ class MacVisionProvider(VisionProvider):
                             if self._note_id(self._url()) != nid:
                                 continue
                             note = self._read_note(nid, title, link, f"{mode}:{term}")
-                        print(f"[抓取] 已读取笔记 {nid[:8]}（正文 {len(note.body)} 字，评论 {len(note.comments)} 条）", flush=True)
+                        print(f"[抓取] 已读取笔记 {nid[:8]}（正文 {len(getattr(note, 'body', ''))} 字，评论 {len(getattr(note, 'comments', ()))} 条）", flush=True)
                         yield note
                         if len(seen) >= self.cfg["max_notes_per_run"]:
                             return
