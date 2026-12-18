@@ -1,0 +1,97 @@
+{
+  "deepseek": {
+    "api_key": "",
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-chat",
+    "fallback_mode": "ocr_deepseek",
+    "multimodal_model": "",
+    "batch_size": 5,
+    "timeout_seconds": 30,
+    "max_tokens_per_run": 30000,
+    "max_fallback_calls_per_run": 3
+  },
+  "discovery": {
+    "browser": "Google Chrome",
+    "modes": ["search_hot", "discover_hot"],
+    "keywords": [
+      "AI视频",
+      "视频模型算力",
+      "大模型API",
+      "Token算力",
+      "可灵",
+      "即梦",
+      "Sora",
+      "Runway",
+      "ComfyUI云端",
+      "GPU算力"
+    ],
+    "discover_channels": ["科技数码"],
+    "max_notes_per_run": 20,
+    "max_comments_per_note": 25,
+    "scroll_delay_range_sec": [1.8, 4.2],
+    "note_dwell_range_sec": [3.0, 6.5]
+  },
+  "prefilter": {
+    "include_keywords": [
+      "算力",
+      "token",
+      "Token",
+      "API",
+      "api",
+      "额度",
+      "太贵",
+      "烧钱",
+      "并发",
+      "限流",
+      "中转",
+      "显卡",
+      "GPU",
+      "视频生成",
+      "可灵",
+      "即梦",
+      "Sora",
+      "Runway",
+      "Vidu",
+      "海螺",
+      "批量生成",
+      "工作流",
+      "部署"
+    ],
+    "exclude_keywords": [
+      "招聘",
+      "兼职",
+      "免费领资料",
+      "互粉",
+      "接广"
+    ],
+    "risk_popup_keywords": [
+      "请完成安全验证",
+      "向右滑动",
+      "拖动滑块",
+      "登录已过期",
+      "扫码登录",
+      "操作过于频繁",
+      "账号异常",
+      "人机验证"
+    ]
+  },
+  "outreach": {
+    "enabled": false,
+    "dry_run": true,
+    "channels": ["comment", "dm"],
+    "min_intent_level": "high",
+    "max_comments_per_day": 8,
+    "max_dms_per_day": 5,
+    "min_interval_seconds": 90,
+    "max_interval_seconds": 210
+  },
+  "storage": {
+    "db_path": "data/xhs_leads.db",
+    "screenshot_dir": "screenshots",
+    "export_dir": "exports"
+  },
+  "dashboard": {
+    "host": "127.0.0.1",
+    "port": 8765
+  }
+}
