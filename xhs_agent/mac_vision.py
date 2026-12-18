@@ -228,18 +228,22 @@ class MacVisionProvider(VisionProvider):
                         nid = self._note_id(link)
                         if nid and nid not in seen and (nid not in fresh or "xsec_token=" in link):
                             fresh[nid] = link, title
+                    print(f"[翻页] 第 {turn + 1} 屏发现 {len(fresh)} 篇新笔记（累计 {len(seen)}/{self.cfg['max_notes_per_run']}）", flush=True)
                     stale = 0 if fresh else stale + 1
                     for nid, (link, title) in fresh.items():
                         seen.add(nid)
+                        print(f"[进帖] 打开笔记 {nid[:8]}：{title[:24]}", flush=True)
                         with self._temporary_tab(link):
                             if self._note_id(self._url()) != nid:
                                 continue
                             note = self._read_note(nid, title, link, f"{mode}:{term}")
+                        print(f"[抓取] 已读取笔记 {nid[:8]}（正文 {len(note.body)} 字，评论 {len(note.comments)} 条）", flush=True)
                         yield note
                         if len(seen) >= self.cfg["max_notes_per_run"]:
                             return
                     if stale >= 2 or turn == limit or not self._scroll_feed():
                         break
+                    print(f"[滚动] 已向下翻页，准备扫描第 {turn + 2} 屏...", flush=True)
 
     @staticmethod
     def _note_id(link):
@@ -464,11 +468,14 @@ class MacVisionProvider(VisionProvider):
         self._guard()
 
     def post_comment(self, lead, message):
+        print(f"[自动评论] 正在打开笔记 {lead.note_id[:8]} 准备留言：{message[:24]}", flush=True)
         with self._temporary_tab(lead.note_url):
             self._verify_note(lead)
             self._compose(lead, message)
+        print(f"[发送成功] 评论已发出：{message[:24]}", flush=True)
 
     def send_dm(self, lead, user, message):
+        print(f"[自动私信] 正在检查用户 {user} 是否有私信入口...", flush=True)
         with self._temporary_tab(lead.note_url):
             self._verify_note(lead)
             matched_comment = (getattr(lead, "matched_comment", "") or "").strip()

@@ -123,6 +123,7 @@ class LeadAgentRunner:
                         if len(pending_batch) >= batch_size:
                             process_batch()
                     else:
+                        print(f"[初筛跳过] 未命中业务词：{note.title[:24]}", flush=True)
                         store.mark_note_seen(note)
                 process_batch()
                 if not budget.tripped:
