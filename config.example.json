@@ -5,7 +5,7 @@
     "model": "deepseek-chat",
     "fallback_mode": "ocr_deepseek",
     "multimodal_model": "",
-    "batch_size": 5,
+    "batch_size": 3,
     "timeout_seconds": 30,
     "max_tokens_per_run": 30000,
     "max_fallback_calls_per_run": 3
@@ -76,8 +76,8 @@
     ]
   },
   "outreach": {
-    "enabled": false,
-    "dry_run": true,
+    "enabled": true,
+    "dry_run": false,
     "channels": ["comment", "dm"],
     "min_intent_level": "high",
     "max_comments_per_day": 8,

@@ -1,0 +1,163 @@
+from __future__ import annotations
+
+import csv
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from xhs_agent.config import ROOT, load_config
+from xhs_agent.deepseek_client import DeepSeekClient
+from xhs_agent.mac_vision import MacVisionProvider, MockVisionProvider
+from xhs_agent.models import BudgetState, OCRBlock, RiskPauseError
+from xhs_agent.outreach import OutreachExecutor
+from xhs_agent.prefilter import detect_risk_popup, prefilter_note
+from xhs_agent.runner import LeadAgentRunner, mock_transport
+from xhs_agent.storage import LeadStore
+
+
+class PipelineTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.db = self.dir / "test.db"
+        with patch.dict(os.environ, DEEPSEEK_API_KEY=""):
+            self.cfg = load_config(ROOT / "config.example.json")
+        self.cfg["storage"].update(db_path=str(self.db), export_dir=str(self.dir),
+                                   screenshot_dir=str(self.dir))
+        self.vision = MockVisionProvider()
+        self.notes = list(self.vision.discover_notes())
+        self.client = DeepSeekClient(self.cfg, mock_transport)
+
+    def test_config(self):
+        path = self.dir / "config.json"
+        self.cfg["deepseek"]["batch_size"] = 0
+        path.write_text(json.dumps(self.cfg))
+        with self.assertRaises(ValueError):
+            load_config(path)
+        with patch.dict(os.environ, DEEPSEEK_API_KEY="test"):
+            self.assertEqual(load_config(self.dir / "missing")["deepseek"]["api_key"], "test")
+
+    def test_filter(self):
+        ad = self.notes[-1]
+        self.assertFalse(prefilter_note(ad, ["gpu"], ["招聘"])[0])
+        ad.comments[0].content = "需要 ToKeN"
+        self.assertEqual(prefilter_note(ad, ["token"], ["招聘"]), (True, ["token"], "需要 ToKeN"))
+        self.assertFalse(prefilter_note(self.notes[-2], ["GPU"], [])[0])
+
+    def test_risk(self):
+        for data in ("扫码登录", ["扫码", "登录"], [OCRBlock("扫码登录", 0, 0, 1, 1)]):
+            self.assertEqual(detect_risk_popup(data, ["扫码登录"]), "扫码登录")
+        result = LeadAgentRunner(self.cfg, inject_risk=True).run()
+        self.assertEqual(result["status"], "paused_risk")
+        self.assertIn("安全验证", result["stop_reason"])
+        self.assertEqual(result["tokens_used"], 0)
+
+    def test_batches(self):
+        self.cfg["deepseek"]["batch_size"] = 2
+        budget = BudgetState(30000, 1)
+        leads = self.client.evaluate_notes_batch(self.notes[:4], budget)
+        self.assertEqual(budget.api_calls, 2)
+        self.assertEqual(sum(l.tokens_used for l in leads), budget.tokens_used)
+        self.assertEqual([l.demand_type for l in leads[:3]], ["token_compute", "video_compute", "both"])
+        budget = BudgetState(0, 1)
+        self.assertEqual(self.client.evaluate_notes_batch(self.notes, budget), [])
+        self.assertTrue(budget.tripped)
+        self.assertEqual(budget.api_calls, 0)
+        self.client.transport = lambda p: dict(mock_transport(p), usage={"total_tokens": 40000})
+        budget = BudgetState(30000, 1)
+        over_leads = self.client.evaluate_notes_batch(self.notes, budget)
+        self.assertEqual((budget.tokens_used, budget.api_calls, budget.tripped), (40000, 1, True))
+        # Already-paid batch results must be preserved so notes are marked seen and not billed again.
+        self.assertEqual(len(over_leads), 2)
+        # Verify max_tokens cap is passed in request payload.
+        captured = {}
+        def cap_transport(p):
+            captured["max_tokens"] = p.get("max_tokens")
+            return mock_transport(p)
+        self.client.transport = cap_transport
+        self.client.evaluate_notes_batch(self.notes[:1], BudgetState(30000, 1))
+        self.assertIsInstance(captured.get("max_tokens"), int)
+        self.assertLessEqual(captured["max_tokens"], 1200)
+
+    def test_fallback(self):
+        transport = Mock(return_value={"choices": [{"message": {"content": '{"action":"click","x":1,"y":2}'}}]})
+        self.cfg["deepseek"].update(fallback_mode="multimodal_api", multimodal_model="vision")
+        client = DeepSeekClient(self.cfg, transport)
+        budget = BudgetState(30000, 1)
+        self.assertEqual(client.plan_fallback_action([], "筛选", budget)["x"], 1)
+        self.assertIsInstance(transport.call_args.args[0]["messages"][1]["content"], str)
+        self.assertEqual(client.plan_fallback_action([], "筛选", budget),
+                         {"action": "pause", "reason": "fallback_budget_exceeded"})
+        self.assertTrue(budget.tripped)
+        transport.assert_called_once()
+
+    def test_outreach(self):
+        a, b = self.client.evaluate_notes_batch(self.notes[:2], BudgetState(30000, 1))
+        sleep = Mock()
+        with LeadStore(self.db) as store:
+            self.cfg["outreach"]["dry_run"] = True
+            executor = OutreachExecutor(self.cfg, store, self.vision, sleep)
+            self.assertEqual([r.status for r in executor.execute(a)], ["dry_run"]*2)
+            self.assertFalse(self.vision.comments or self.vision.dms)
+            self.cfg["outreach"].update(enabled=True, dry_run=False, max_comments_per_day=1, max_dms_per_day=1)
+            self.assertEqual([r.status for r in executor.execute(a)], ["sent"]*2)
+            self.assertEqual([r.detail for r in executor.execute(a)], ["duplicate"]*2)
+            self.assertEqual([r.detail for r in executor.execute(b)], ["daily_limit"]*2)
+            self.assertEqual(len(self.vision.comments), 1)
+            self.assertEqual(len(self.vision.dms), 1)
+            sleep.assert_called_once()
+            self.cfg["outreach"]["max_comments_per_day"] = 2
+            self.vision.inject_risk = True
+            with self.assertRaises(RiskPauseError):
+                executor.execute(b)
+            self.assertEqual(store.list_actions()[0]["status"], "paused_risk")
+            # paused_risk conservatively counts toward daily quota and note dedup.
+            self.assertEqual(store.count_actions_today("comment"), 2)
+            self.assertTrue(store.has_outreach_for_note(b.note_id, "comment"))
+
+    def test_mac_commands(self):
+        mac = MacVisionProvider(self.cfg)
+        with patch.object(mac, "_run", return_value="[]") as run, patch.object(Path, "is_file", return_value=False):
+            path = mac.capture_screen()
+            run.assert_called_with("screencapture", "-x", "-m", path)
+            self.assertEqual(mac.run_ocr(path), [])
+            run.assert_called_with("swift", str(ROOT / "scripts/mac_ocr.swift"), path)
+            with patch.object(mac, "run_ocr", return_value=[OCRBlock("验证码", 1, 1, 1, 1)]):
+                with self.assertRaises(RiskPauseError):
+                    mac._click(["发送"])
+                run.assert_called_with("screencapture", "-x", "-m", unittest.mock.ANY)
+        with patch.object(mac, "_run") as run, patch.object(Path, "is_file", return_value=True):
+            mac._swift("mac_input", "scroll", -4)
+            run.assert_called_once_with(str(ROOT / "scripts/bin/mac_input"), "scroll", "-4")
+        # URL-level captcha/login detection must raise RiskPauseError.
+        with patch.object(mac, "_apple", side_effect=["Google Chrome", "https://www.xiaohongshu.com/login?redirect=1"]):
+            with self.assertRaises(RiskPauseError):
+                mac._check_focus()
+
+    def test_mock_isolation_with_api_key(self):
+        cfg = load_config(ROOT / "config.example.json")
+        cfg["deepseek"]["api_key"] = "sk-real-key-should-not-be-called"
+        runner = LeadAgentRunner(cfg, mode="mock")
+        self.assertIs(runner.client.transport, mock_transport)
+        db_path, export_dir = runner._resolve_storage_paths()
+        self.assertEqual(db_path.name, "xhs_leads_mock.db")
+        self.assertEqual(export_dir.name, "mock")
+
+    def test_pipeline(self):
+        runner = LeadAgentRunner(self.cfg)
+        first = runner.run()
+        self.assertEqual((first["notes_scanned"], first["notes_prefiltered"], first["leads_found"]), (6, 4, 4))
+        self.assertGreater(first["tokens_used"], 0)
+        runner.client.transport = Mock(side_effect=AssertionError("重复调用"))
+        self.assertEqual(runner.run()["tokens_used"], 0)
+        with LeadStore(self.db) as store:
+            self.assertEqual(store.get_summary()["total_seen"], 6)
+            self.assertEqual(len(store.list_runs()), 2)
+            self.assertEqual(len(store.list_actions()), 6)
+            self.assertEqual(store.list_leads(), json.loads((self.dir / "leads.json").read_text(encoding="utf8")))
+        with (self.dir / "leads.csv").open(encoding="utf-8-sig", newline="") as stream:
+            self.assertEqual(len(list(csv.DictReader(stream))), 4)

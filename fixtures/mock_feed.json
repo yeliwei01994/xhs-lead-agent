@@ -1,0 +1,95 @@
+{
+  "risk_popup": "请完成安全验证，向右滑动",
+  "notes": [
+    {
+      "note_id": "mock-1",
+      "title": "工作室急求稳定大模型API",
+      "body": "日耗百万 Token，最近限流，急需扩容",
+      "author": "阿泽工作室",
+      "source_section": "search_hot",
+      "note_url": "mock://notes/1",
+      "comments": [
+        {
+          "comment_id": "c0",
+          "author": "小林",
+          "content": "并发能到多少？"
+        }
+      ]
+    },
+    {
+      "note_id": "mock-2",
+      "title": "短剧团队急需视频生成算力",
+      "body": "可灵批量生成太贵，求稳定 GPU",
+      "author": "小鱼短剧",
+      "source_section": "discover_hot",
+      "note_url": "mock://notes/2",
+      "comments": [
+        {
+          "comment_id": "c1",
+          "author": "小林",
+          "content": "视频模型按秒怎么计费？"
+        }
+      ]
+    },
+    {
+      "note_id": "mock-3",
+      "title": "急找一站式算力供应",
+      "body": "大模型 API 写脚本，视频生成做分镜，求报价",
+      "author": "影像研究员",
+      "source_section": "search_hot",
+      "note_url": "mock://notes/3",
+      "comments": [
+        {
+          "comment_id": "c2",
+          "author": "小林",
+          "content": "Token 和视频能一起买吗？"
+        }
+      ]
+    },
+    {
+      "note_id": "mock-4",
+      "title": "独立开发者观望中",
+      "body": "想了解 Token 额度，暂时没预算",
+      "author": "码农小七",
+      "source_section": "discover_hot",
+      "note_url": "mock://notes/4",
+      "comments": [
+        {
+          "comment_id": "c3",
+          "author": "小林",
+          "content": "先收藏"
+        }
+      ]
+    },
+    {
+      "note_id": "mock-5",
+      "title": "周末去看海",
+      "body": "天气真好",
+      "author": "七月",
+      "source_section": "search_hot",
+      "note_url": "mock://notes/5",
+      "comments": [
+        {
+          "comment_id": "c4",
+          "author": "小林",
+          "content": "在哪拍的？"
+        }
+      ]
+    },
+    {
+      "note_id": "mock-6",
+      "title": "招聘 GPU 销售",
+      "body": "兼职推广算力套餐，免费领资料",
+      "author": "招聘君",
+      "source_section": "discover_hot",
+      "note_url": "mock://notes/6",
+      "comments": [
+        {
+          "comment_id": "c5",
+          "author": "小林",
+          "content": "已投简历"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>小红书算力获客线索看板</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --panel-2: #26334a;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --border: #334155;
+      --accent: #38bdf8;
+      --high: #f43f5e;
+      --medium: #f59e0b;
+      --low: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .container { max-width: 1200px; margin: 0 auto; padding: 24px 20px 48px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 20px;
+    }
+    h1 { margin: 0; font-size: 22px; font-weight: 700; }
+    .subtitle { color: var(--muted); font-size: 13px; margin-top: 4px; }
+    .btn {
+      background: var(--accent); color: #082f49; border: none; border-radius: 8px;
+      padding: 8px 14px; font-weight: 600; cursor: pointer; font-size: 13px;
+    }
+    .btn.secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+    .btn:hover { opacity: 0.92; }
+    .stats {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 12px; margin-bottom: 20px;
+    }
+    .stat-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 14px 16px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-value { font-size: 24px; font-weight: 700; margin-top: 4px; }
+    .toolbar {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px 14px; margin-bottom: 18px;
+    }
+    select {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 10px; font-size: 13px;
+    }
+    .lead-list { display: grid; gap: 14px; }
+    .lead-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px;
+    }
+    .lead-top { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; align-items: center; }
+    .lead-title { font-size: 16px; font-weight: 700; margin: 0; }
+    .badges { display: flex; gap: 6px; flex-wrap: wrap; }
+    .badge {
+      font-size: 12px; padding: 2px 8px; border-radius: 999px; font-weight: 600;
+      background: var(--panel-2); color: var(--text);
+    }
+    .badge.high { background: rgba(244, 63, 94, 0.18); color: #fda4af; }
+    .badge.medium { background: rgba(245, 158, 11, 0.18); color: #fcd34d; }
+    .badge.low { background: rgba(34, 197, 94, 0.18); color: #86efac; }
+    .meta { color: var(--muted); font-size: 12px; margin: 8px 0; display: flex; flex-wrap: wrap; gap: 14px; }
+    .meta a { color: var(--accent); text-decoration: none; }
+    .reason { font-size: 14px; margin: 8px 0 12px; }
+    .drafts { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+    .draft-box {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px;
+    }
+    .draft-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; font-size: 12px; color: var(--muted); }
+    .draft-text { font-size: 13px; white-space: pre-wrap; margin: 0; }
+    .section-title { font-size: 16px; margin: 28px 0 10px; }
+    table { width: 100%; border-collapse: collapse; background: var(--panel); border-radius: 12px; overflow: hidden; font-size: 13px; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { color: var(--muted); font-weight: 600; background: var(--panel-2); }
+    .empty { color: var(--muted); text-align: center; padding: 36px 16px; background: var(--panel); border-radius: 12px; border: 1px dashed var(--border); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>小红书算力获客线索看板</h1>
+        <div class="subtitle">Mac 本地视觉初筛 + DeepSeek 低 Token 意向识别 + 安全触达记录</div>
+      </div>
+      <button class="btn" id="refreshBtn">刷新数据</button>
+    </header>
+
+    <section class="stats" id="stats"></section>
+
+    <section class="toolbar">
+      <label>意向等级：
+        <select id="intentFilter">
+          <option value="all">全部</option>
+          <option value="high">高意向</option>
+          <option value="medium">中意向</option>
+          <option value="low">低意向</option>
+        </select>
+      </label>
+      <label>需求类型：
+        <select id="demandFilter">
+          <option value="all">全部</option>
+          <option value="token_compute">Token 算力</option>
+          <option value="video_compute">视频模型算力</option>
+          <option value="both">两者都有</option>
+        </select>
+      </label>
+    </section>
+
+    <section class="lead-list" id="leadList"></section>
+
+    <h2 class="section-title">最近运行记录（含 Token 消耗与停机原因）</h2>
+    <div id="runsTable"></div>
+
+    <h2 class="section-title">最近触达记录（评论 / 私信）</h2>
+    <div id="actionsTable"></div>
+  </div>
+
+  <script>
+    const DEMAND_LABELS = {
+      token_compute: "Token 算力",
+      video_compute: "视频模型算力",
+      both: "Token + 视频算力",
+      none: "无明确算力需求"
+    };
+    const INTENT_LABELS = { high: "高意向", medium: "中意向", low: "低意向", none: "无" };
+
+    function esc(str) {
+      return String(str || "").replace(/[&<>"']/g, s => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[s]));
+    }
+
+    async function copyText(text, btn) {
+      try {
+        await navigator.clipboard.writeText(text);
+        const old = btn.textContent;
+        btn.textContent = "已复制";
+        setTimeout(() => { btn.textContent = old; }, 1200);
+      } catch {
+        alert("复制失败，请手动选中复制");
+      }
+    }
+
+    async function loadDashboard() {
+      const intent = document.getElementById("intentFilter").value;
+      const demand = document.getElementById("demandFilter").value;
+      const res = await fetch(`/api/dashboard?intent=${encodeURIComponent(intent)}&demand=${encodeURIComponent(demand)}`);
+      const data = await res.json();
+
+      const s = data.summary;
+      document.getElementById("stats").innerHTML = [
+        ["已扫描帖子", s.total_seen],
+        ["命中目标线索", s.total_leads],
+        ["高意向线索", s.high_intent],
+        ["中意向线索", s.medium_intent],
+        ["累计 Token 消耗", s.total_tokens],
+        ["触达记录数", s.total_actions]
+      ].map(([label, val]) => `
+        <div class="stat-card">
+          <div class="stat-label">${label}</div>
+          <div class="stat-value">${val}</div>
+        </div>
+      `).join("");
+
+      const leadList = document.getElementById("leadList");
+      if (!data.leads.length) {
+        leadList.innerHTML = `<div class="empty">暂无符合条件的线索。先运行一次抓取（如 <code>python -m xhs_agent.runner --mode mock</code>）后刷新即可看到结果。</div>`;
+      } else {
+        leadList.innerHTML = data.leads.map((lead, idx) => `
+          <article class="lead-card">
+            <div class="lead-top">
+              <h3 class="lead-title">${esc(lead.note_title || lead.note_id)}</h3>
+              <div class="badges">
+                <span class="badge ${esc(lead.intent_level)}">${INTENT_LABELS[lead.intent_level] || esc(lead.intent_level)}</span>
+                <span class="badge">${DEMAND_LABELS[lead.demand_type] || esc(lead.demand_type)}</span>
+                <span class="badge">Token: ${lead.tokens_used || 0}</span>
+              </div>
+            </div>
+            <div class="meta">
+              <span>板块：${esc(lead.source_section)}</span>
+              <span>目标用户：${esc((lead.target_users || []).join("、") || "原帖作者")}</span>
+              <span>时间：${esc(lead.created_at)}</span>
+              ${lead.note_url ? `<a href="${esc(lead.note_url)}" target="_blank" rel="noopener">打开原帖</a>` : ""}
+            </div>
+            <div class="reason"><strong>判断理由：</strong>${esc(lead.reason)}</div>
+            ${lead.matched_comment ? `<div class="meta">命中评论/片段：${esc(lead.matched_comment)}</div>` : ""}
+            <div class="drafts">
+              <div class="draft-box">
+                <div class="draft-header">
+                  <span>建议评论话术</span>
+                  <button class="btn secondary" data-copy-idx="${idx}" data-copy-kind="comment">复制</button>
+                </div>
+                <p class="draft-text">${esc(lead.suggested_comment || "无")}</p>
+              </div>
+              <div class="draft-box">
+                <div class="draft-header">
+                  <span>建议私信话术</span>
+                  <button class="btn secondary" data-copy-idx="${idx}" data-copy-kind="dm">复制</button>
+                </div>
+                <p class="draft-text">${esc(lead.suggested_dm || "无")}</p>
+              </div>
+            </div>
+          </article>
+        `).join("");
+
+        leadList.querySelectorAll("button[data-copy-idx]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            const lead = data.leads[Number(btn.dataset.copyIdx)];
+            const text = btn.dataset.copyKind === "comment" ? lead.suggested_comment : lead.suggested_dm;
+            copyText(text || "", btn);
+          });
+        });
+      }
+
+      document.getElementById("runsTable").innerHTML = data.runs.length ? `
+        <table>
+          <thead><tr><th>运行 ID</th><th>模式</th><th>状态</th><th>扫描</th><th>初筛通过</th><th>命中线索</th><th>Token</th><th>兜底次数</th><th>停机说明</th></tr></thead>
+          <tbody>
+            ${data.runs.map(r => `<tr>
+              <td>${esc(r.run_id)}</td><td>${esc(r.mode)}</td><td>${esc(r.status)}</td>
+              <td>${r.notes_scanned}</td><td>${r.notes_prefiltered}</td><td>${r.leads_found}</td>
+              <td>${r.tokens_used}</td><td>${r.fallback_calls}</td><td>${esc(r.stop_reason || "-")}</td>
+            </tr>`).join("")}
+          </tbody>
+        </table>
+      ` : `<div class="empty">暂无运行记录</div>`;
+
+      document.getElementById("actionsTable").innerHTML = data.actions.length ? `
+        <table>
+          <thead><tr><th>时间</th><th>帖子</th><th>目标用户</th><th>渠道</th><th>状态</th><th>内容</th></tr></thead>
+          <tbody>
+            ${data.actions.map(a => `<tr>
+              <td>${esc(a.created_at)}</td><td>${esc(a.note_id)}</td><td>${esc(a.target_user)}</td>
+              <td>${esc(a.channel)}</td><td>${esc(a.status)}</td><td>${esc(a.message)}</td>
+            </tr>`).join("")}
+          </tbody>
+        </table>
+      ` : `<div class="empty">暂无触达记录</div>`;
+    }
+
+    document.getElementById("refreshBtn").addEventListener("click", loadDashboard);
+    document.getElementById("intentFilter").addEventListener("change", loadDashboard);
+    document.getElementById("demandFilter").addEventListener("change", loadDashboard);
+    loadDashboard();
+  </script>
+</body>
+</html>
