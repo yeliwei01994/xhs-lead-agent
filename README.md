@@ -12,6 +12,12 @@
 - **模型自动回复（评论 / 私信）**：DeepSeek 识别高意向客户并生成自然回复后，Mac 自动定位输入框、粘贴并点击「发送」；默认已开启自动回复，并自带每日评论/私信上限（默认每日 8 条评论、5 条私信）、90~210 秒随机间隔、同帖去重与验证码自动暂停。如需先演练不真发，可加 `--dry-run`。
 - **本地线索看板**：浏览器打开 `http://127.0.0.1:8765` 查看高意向线索、判断理由、一键复制话术、Token 消耗与触达记录。
 
+## 双击启动总控台（macOS）
+
+在 Finder 中双击 `启动总控台.command`，首次运行请右键选择「打开」并确认。若提示没有执行权限，在项目目录执行 `chmod +x 启动总控台.command start_mac.sh` 后重试。首次启动会按需从模板生成 `config.json`，并在首次运行或 Swift 源文件更新时编译辅助程序。
+
+浏览器会打开 [本机总控台](http://127.0.0.1:8765)。保留终端窗口，选择模拟模式或真实模式后点击「启动任务」。真实运行前请完成下方权限和 API Key 配置。启用触达且关闭演练时，真实任务会发送评论和私信。保存参数会同时保存演练开关。点击「停止」结束任务，在终端按 Ctrl+C 关闭服务。
+
 ## 快速上手（macOS 真实运行）
 
 1. 将整个 `xhs-lead-agent` 文件夹复制到 Mac，先在 Mac 版 **Google Chrome** 中登录小红书网页版（`https://www.xiaohongshu.com`）。
@@ -55,5 +61,5 @@ python -m xhs_agent.dashboard
 - `xhs_agent/outreach.py`：安全评论/私信执行器（dry-run、每日限额、去重、随机间隔）
 - `xhs_agent/storage.py`：SQLite 去重与线索/运行/触达持久化 + CSV/JSON 导出
 - `xhs_agent/runner.py`：主调度流程与命令行入口
-- `xhs_agent/dashboard.py` & `web/index.html`：本地线索查看看板
+- `xhs_agent/dashboard.py` & `web/index.html`：本地获客总控台
 - `scripts/mac_ocr.swift` & `scripts/mac_input.swift`：macOS 原生 Apple Vision OCR 与输入脚本

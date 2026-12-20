@@ -1,248 +1,393 @@
-"""Lightweight local web dashboard for reviewing high-intent Xiaohongshu leads."""
+"""Local console for the lead agent."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
-from http import HTTPStatus
+import subprocess
+import sys
+import threading
+from collections import deque
+from contextlib import closing
+from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import parse_qs, urlparse
 
+from .storage import LeadStore
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-WEB_DIR = PROJECT_ROOT / "web"
+CONFIG = PROJECT_ROOT / "config.json"
+EXAMPLE = PROJECT_ROOT / "config.example.json"
+FIELDS = {
+    "keywords": "discovery", "max_notes_per_run": "discovery",
+    "include_keywords": "prefilter", "exclude_keywords": "prefilter",
+    "batch_size": "deepseek", "min_intent_level": "outreach",
+    "max_comments_per_day": "outreach", "max_dms_per_day": "outreach",
+    "enabled": "outreach", "dry_run": "outreach",
+}
 
 
-def _load_config_dict(config_path: Path | None = None) -> dict[str, Any]:
-    candidates = [config_path] if config_path else [PROJECT_ROOT / "config.json", PROJECT_ROOT / "config.example.json"]
-    for path in candidates:
-        if path and path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
-    return {
-        "storage": {"db_path": "data/xhs_leads.db", "screenshot_dir": "screenshots"},
-        "dashboard": {"host": "127.0.0.1", "port": 8765},
-    }
+def read_config(path):
+    return json.loads((path if path.exists() else EXAMPLE).read_text(encoding="utf-8-sig"))
 
 
-def _resolve_path(raw: str) -> Path:
-    p = Path(raw)
-    return p if p.is_absolute() else (PROJECT_ROOT / p)
+def public_config(cfg):
+    values = {key: cfg[section][key] for key, section in FIELDS.items()}
+    values["has_api_key"] = bool(os.getenv("DEEPSEEK_API_KEY", "").strip()
+                                 or cfg["deepseek"].get("api_key", "").strip())
+    return values
 
 
-def query_dashboard_data(
-    db_path: Path,
-    intent_level: str | None = None,
-    demand_type: str | None = None,
-    only_targets: bool = True,
-) -> dict[str, Any]:
-    if not db_path.exists():
-        return {
-            "db_exists": False,
-            "summary": {
-                "total_seen": 0,
-                "total_leads": 0,
-                "high_intent": 0,
-                "medium_intent": 0,
-                "total_tokens": 0,
-                "total_actions": 0,
-            },
-            "leads": [],
-            "runs": [],
-            "actions": [],
-        }
-
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+def save_config(path, changes):
+    if not changes or changes.keys() - FIELDS.keys():
+        raise ValueError
+    cfg = read_config(path)
+    for key, value in changes.items():
+        if key.endswith("keywords"):
+            valid = isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)
+        elif key in ("dry_run", "enabled"):
+            valid = type(value) is bool
+        elif key == "min_intent_level":
+            valid = value in ("high", "medium", "low")
+        else:
+            valid = type(value) is int and value >= int(key in ("batch_size", "max_notes_per_run"))
+        if not valid:
+            raise ValueError
+        cfg[FIELDS[key]][key] = value
+    payload = (json.dumps(cfg, ensure_ascii=False, indent=2) + "\n").encode()
+    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        temp = Path(f.name)
     try:
-        cur = conn.cursor()
-
-        def _table_exists(name: str) -> bool:
-            row = cur.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
-            ).fetchone()
-            return row is not None
-
-        if not _table_exists("leads"):
-            return {
-                "db_exists": True,
-                "summary": {
-                    "total_seen": 0,
-                    "total_leads": 0,
-                    "high_intent": 0,
-                    "medium_intent": 0,
-                    "total_tokens": 0,
-                    "total_actions": 0,
-                },
-                "leads": [],
-                "runs": [],
-                "actions": [],
-            }
-
-        total_seen = cur.execute("SELECT COUNT(*) FROM seen_notes").fetchone()[0] if _table_exists("seen_notes") else 0
-        total_leads = cur.execute("SELECT COUNT(*) FROM leads WHERE is_target = 1").fetchone()[0]
-        high_intent = cur.execute("SELECT COUNT(*) FROM leads WHERE is_target = 1 AND intent_level = 'high'").fetchone()[0]
-        medium_intent = cur.execute("SELECT COUNT(*) FROM leads WHERE is_target = 1 AND intent_level = 'medium'").fetchone()[0]
-        total_tokens = (
-            cur.execute("SELECT COALESCE(SUM(tokens_used), 0) FROM runs").fetchone()[0]
-            if _table_exists("runs")
-            else 0
-        )
-        total_actions = cur.execute("SELECT COUNT(*) FROM actions").fetchone()[0] if _table_exists("actions") else 0
-
-        clauses: list[str] = []
-        params: list[Any] = []
-        if only_targets:
-            clauses.append("is_target = 1")
-        if intent_level and intent_level != "all":
-            clauses.append("intent_level = ?")
-            params.append(intent_level)
-        if demand_type and demand_type != "all":
-            clauses.append("demand_type = ?")
-            params.append(demand_type)
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        lead_rows = cur.execute(
-            f"""
-            SELECT * FROM leads
-            {where_sql}
-            ORDER BY
-              CASE intent_level WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
-              created_at DESC
-            LIMIT 200
-            """,
-            params,
-        ).fetchall()
-
-        leads: list[dict[str, Any]] = []
-        for row in lead_rows:
-            item = dict(row)
-            item["is_target"] = bool(item.get("is_target"))
-            try:
-                item["pain_points"] = json.loads(item.get("pain_points_json") or "[]")
-            except json.JSONDecodeError:
-                item["pain_points"] = []
-            try:
-                item["target_users"] = json.loads(item.get("target_users_json") or "[]")
-            except json.JSONDecodeError:
-                item["target_users"] = []
-            leads.append(item)
-
-        runs = (
-            [dict(r) for r in cur.execute("SELECT * FROM runs ORDER BY started_at DESC LIMIT 20").fetchall()]
-            if _table_exists("runs")
-            else []
-        )
-        actions = (
-            [dict(r) for r in cur.execute("SELECT * FROM actions ORDER BY created_at DESC LIMIT 50").fetchall()]
-            if _table_exists("actions")
-            else []
-        )
-
-        return {
-            "db_exists": True,
-            "summary": {
-                "total_seen": total_seen,
-                "total_leads": total_leads,
-                "high_intent": high_intent,
-                "medium_intent": medium_intent,
-                "total_tokens": total_tokens,
-                "total_actions": total_actions,
-            },
-            "leads": leads,
-            "runs": runs,
-            "actions": actions,
-        }
+        temp.write_bytes(payload)
+        temp.replace(path)
     finally:
-        conn.close()
+        temp.unlink(missing_ok=True)
+    return public_config(cfg)
 
 
-def create_server(db_path: Path, screenshot_dir: Path, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
-    resolved_screenshot_dir = screenshot_dir.resolve()
+def query_dashboard_data(db_path: Path, intent_level=None, demand_type=None, only_targets=True,
+                         q=None, config_path=CONFIG):
+    exists = db_path.exists()
+    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro" if exists else ":memory:",
+                                 uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        # Supply empty temporary tables for a new or partially initialized database.
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"runs", "actions", "leads", "seen_notes"} <= tables:
+            with LeadStore(":memory:") as schema:
+                for name, sql in schema.db.execute("SELECT name,sql FROM sqlite_master WHERE type='table'"):
+                    if name not in tables:
+                        db.execute(sql.replace("CREATE TABLE", "CREATE TEMP TABLE", 1))
+        result = metrics(db, read_config(config_path)["outreach"])
+        result["db_exists"] = exists
+        clauses, args = ["1"], []
+        if only_targets:
+            clauses.append("is_target=1")
+        for field, value in (("intent_level", intent_level), ("demand_type", demand_type)):
+            if value and value != "all":
+                clauses.append(field + "=?")
+                args.append(value)
+        if q:
+            fields = ("note_id", "note_title", "source_section", "reason", "matched_comment",
+                      "pain_points_json", "target_users_json", "suggested_comment", "suggested_dm")
+            clauses.append("(" + " OR ".join(f"instr(lower({k}),lower(?))" for k in fields) + ")")
+            args.extend([q] * len(fields))
+        leads = [dict(r) for r in db.execute(f"""
+            SELECT * FROM leads WHERE {' AND '.join(clauses)}
+            ORDER BY CASE intent_level WHEN 'high' THEN 1 WHEN 'medium' THEN 2
+                WHEN 'low' THEN 3 ELSE 4 END, created_at DESC LIMIT 200""", args)]
+        index = {}
+        for lead in leads:
+            lead["is_target"] = bool(lead["is_target"])
+            for key in ("pain_points", "target_users"):
+                try:
+                    lead[key] = json.loads(lead[key + "_json"] or "[]")
+                except ValueError:
+                    lead[key] = []
+            index[lead["note_id"]] = lead["action_statuses"] = {}
+        if index:
+            placeholders = ",".join("?" for _ in index)
+            for note, channel, status, detail in db.execute(f"""
+                SELECT note_id,channel,status,detail FROM actions WHERE note_id IN ({placeholders})
+                ORDER BY created_at DESC,rowid DESC""", tuple(index)):
+                index[note].setdefault(channel, dict(status=status, detail=detail))
+        result["leads"] = leads
+        result["runs"] = [dict(r) for r in db.execute("SELECT * FROM runs ORDER BY started_at DESC LIMIT 20")]
+        result["actions"] = [dict(r) for r in db.execute("SELECT * FROM actions ORDER BY created_at DESC LIMIT 50")]
+        return result
 
-    class DashboardHandler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
-            return
 
-        def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+def metrics(db, limits):
+    days = {(date.today() - timedelta(days=i)).isoformat(): dict(scanned=0, leads=0, sent=0, tokens=0)
+            for i in reversed(range(7))}
+    today = dict(prefiltered=0, high_intent=0, comments_sent=0, dms_sent=0)
+    current = list(days)[-1]
+    scanned, passed, tokens = db.execute("""
+        SELECT coalesce(sum(notes_scanned),0),coalesce(sum(notes_prefiltered),0),
+               coalesce(sum(tokens_used),0) FROM runs""").fetchone()
+    for day, count, pre, cost in db.execute("""
+        SELECT substr(started_at,1,10),sum(notes_scanned),sum(notes_prefiltered),sum(tokens_used)
+        FROM runs WHERE started_at>=? GROUP BY 1""", (min(days),)):
+        if day in days:
+            days[day].update(scanned=count or 0, tokens=cost or 0)
+            if day == current:
+                today["prefiltered"] = pre or 0
+    for day, count, high in db.execute("""
+        SELECT substr(created_at,1,10),count(*),sum(intent_level='high')
+        FROM leads WHERE is_target=1 AND created_at>=? GROUP BY 1""", (min(days),)):
+        if day in days:
+            days[day]["leads"] = count
+            if day == current:
+                today["high_intent"] = high or 0
+    quota = dict(comments_limit=limits["max_comments_per_day"], dms_limit=limits["max_dms_per_day"],
+                 comments_used=0, dms_used=0)
+    for day, channel, sent, used in db.execute("""
+        SELECT substr(created_at,1,10),channel,sum(status='sent'),
+               sum(status IN ('sent','pending','paused_risk','failed'))
+        FROM actions WHERE created_at>=? GROUP BY 1,2""", (min(days),)):
+        if day in days:
+            days[day]["sent"] += sent or 0
+            if day == current and channel in ("comment", "dm"):
+                today[channel + "s_sent"] = sent or 0
+                quota[channel + "s_used"] = used or 0
+    today.update({k: days[current][k] for k in ("scanned", "leads", "tokens")})
+    summary = dict(db.execute("""
+        SELECT count(*) total_leads,count(CASE WHEN intent_level='high' THEN 1 END) high_intent,
+        count(CASE WHEN intent_level='medium' THEN 1 END) medium_intent,
+        (SELECT count(*) FROM seen_notes) total_seen,(SELECT count(*) FROM actions) total_actions
+        FROM leads WHERE is_target=1""").fetchone(), total_tokens=tokens)
+    reached = db.execute("SELECT count(DISTINCT note_id) FROM actions WHERE status='sent'").fetchone()[0]
+    funnel = []
+    previous = scanned
+    for stage, label, count in (
+        ("scanned", "累计扫描", scanned), ("prefiltered", "初筛通过", passed),
+        ("leads", "AI 命中", summary["total_leads"]), ("high_intent", "高意向", summary["high_intent"]),
+        ("sent", "成功触达", reached),
+    ):
+        funnel.append(dict(stage=stage, label=label, count=count,
+                           rate=round(count * 100 / previous, 1) if previous else 0))
+        previous = count
+    by_keyword = [dict(r) for r in db.execute("""
+        WITH sent AS (SELECT note_id,sum(channel='comment') c,sum(channel='dm') d
+                      FROM actions WHERE status='sent' GROUP BY note_id)
+        SELECT s.source_section,count(*) scanned,count(l.note_id) leads,
+               count(CASE WHEN l.intent_level='high' THEN 1 END) high_intent,
+               coalesce(sum(c),0) comments_sent,coalesce(sum(d),0) dms_sent
+        FROM seen_notes s LEFT JOIN leads l ON l.note_id=s.note_id AND l.is_target=1
+        LEFT JOIN sent ON sent.note_id=s.note_id GROUP BY s.source_section
+        ORDER BY leads DESC,high_intent DESC,scanned DESC,s.source_section LIMIT 15""")]
+    return dict(summary=summary, today=today, quota=quota, funnel=funnel, by_keyword=by_keyword,
+                daily_trend=[dict(date=k, **v) for k, v in days.items()])
+
+
+class TaskController:
+    def __init__(self, config_path=CONFIG):
+        self.config_path = config_path
+        self.lock = threading.RLock()
+        self.lines = deque(maxlen=300)
+        self.process = self.mode = self.dry_run = None
+
+    def snapshot(self):
+        with self.lock:
+            p = self.process
+            code = p.poll() if p else None
+            running = p is not None and code is None
+            return dict(runtime=dict(running=running, mode=self.mode, dry_run=self.dry_run,
+                                     pid=p.pid if running else None, exit_code=code), logs=list(self.lines))
+
+    def start(self, mode, dry_run):
+        with self.lock:
+            if self.process and self.process.poll() is None:
+                return False
+            args = [sys.executable, "-u", "-m", "xhs_agent.runner", "--config", str(self.config_path),
+                    "--mode", mode, "--dry-run" if dry_run else "--live-outreach"]
+            cfg = read_config(self.config_path)
+            secrets = [os.getenv("DEEPSEEK_API_KEY", "").strip(), cfg["deepseek"].get("api_key", "")]
+            p = subprocess.Popen(args, cwd=PROJECT_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 encoding="utf-8", errors="replace", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            self.process, self.mode, self.dry_run = p, mode, dry_run
+            self.lines.append(f"启动 {mode} · {'演练' if dry_run else '执行'} · PID {p.pid}")
+            threading.Thread(target=self._collect, args=(p, secrets), daemon=True).start()
+            return True
+
+    def _collect(self, p, secrets):
+        with p.stdout:
+            for line in p.stdout:
+                for secret in secrets:
+                    if secret:
+                        line = line.replace(secret, "***")
+                with self.lock:
+                    self.lines.append(line.rstrip())
+        code = p.wait()
+        with self.lock:
+            self.lines.append(f"进程 {p.pid} 已退出，退出码 {code}")
+
+    def stop(self):
+        with self.lock:
+            p = self.process
+            if not p or p.poll() is not None:
+                return
+            p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError
+    return obj
+
+
+def create_server(db_path: Path, screenshot_dir: Path, host="127.0.0.1", port=8765,
+                  config_path=CONFIG, follow_mode=False):
+    if host not in ("localhost", "127.0.0.1"):
+        raise ValueError("仅支持本机地址")
+    config_path = Path(config_path).resolve()
+    root = screenshot_dir.resolve()
+    controller = TaskController(config_path)
+    config_lock = threading.Lock()
+
+    def active_db():
+        if follow_mode and db_path == PROJECT_ROOT / "data/xhs_leads.db":
+            mock = PROJECT_ROOT / "data/xhs_leads_mock.db"
+            mode = controller.snapshot()["runtime"]["mode"]
+            if mode == "mock" or (mode is None and not db_path.exists() and mock.exists()):
+                return mock
+        return db_path
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def send(self, body, mime, status=200):
             self.send_response(status)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            if mime.startswith("text/csv"):
+                self.send_header("Content-Disposition", 'attachment; filename="leads.csv"')
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_file(self, path: Path, content_type: str) -> None:
-            if not path.exists() or not path.is_file():
-                self.send_error(HTTPStatus.NOT_FOUND, "File not found")
-                return
-            data = path.read_bytes()
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+        def reply(self, data, status=200):
+            self.send(json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", status)
 
-        def do_GET(self) -> None:  # noqa: N802
-            parsed = urlparse(self.path)
-            if parsed.path in ("/", "/index.html"):
-                self._send_file(WEB_DIR / "index.html", "text/html; charset=utf-8")
-                return
-            if parsed.path == "/api/dashboard":
-                qs = parse_qs(parsed.query)
-                intent = qs.get("intent", ["all"])[0]
-                demand = qs.get("demand", ["all"])[0]
-                include_non_target = qs.get("all", ["0"])[0] == "1"
-                data = query_dashboard_data(
-                    db_path=db_path,
-                    intent_level=intent,
-                    demand_type=demand,
-                    only_targets=not include_non_target,
-                )
-                self._send_json(data)
-                return
-            if parsed.path.startswith("/screenshots/"):
-                rel_name = parsed.path.removeprefix("/screenshots/")
-                candidate = (resolved_screenshot_dir / rel_name).resolve()
-                if not candidate.is_relative_to(resolved_screenshot_dir):
-                    self.send_error(HTTPStatus.FORBIDDEN, "Forbidden")
-                    return
-                ctype = "image/png" if candidate.suffix.lower() == ".png" else "image/jpeg"
-                self._send_file(candidate, ctype)
-                return
-            self.send_error(HTTPStatus.NOT_FOUND, "Not found")
+        def allowed(self):
+            host_header = self.headers.get("Host", "")
+            port = self.server.server_port
+            return (host_header in (f"localhost:{port}", f"127.0.0.1:{port}")
+                    and self.headers.get("Origin", "http://" + host_header) == "http://" + host_header)
 
-    return ThreadingHTTPServer((host, port), DashboardHandler)
+        def do_POST(self):
+            if not self.allowed():
+                return self.reply({"error": "仅允许本机同源请求"}, 403)
+            try:
+                sizes = self.headers.get_all("Content-Length", [])
+                if len(sizes) != 1 or not sizes[0].isascii() or not sizes[0].isdigit() or "Transfer-Encoding" in self.headers:
+                    raise ValueError
+                size = int(sizes[0])
+                if size > 65536:
+                    return self.reply({"error": "请求超过 64 KB"}, 413)
+                if self.headers.get_content_type() != "application/json":
+                    raise ValueError
+                data = json.loads(self.rfile.read(size).decode(), object_pairs_hook=unique_object)
+                if not isinstance(data, dict):
+                    raise ValueError
+                if self.path == "/api/config":
+                    with config_lock:
+                        saved = save_config(config_path, data)
+                    return self.reply(saved)
+                if self.path == "/api/control/start":
+                    if (data.keys() != {"mode", "dry_run"} or data["mode"] not in ("mock", "mac")
+                            or type(data["dry_run"]) is not bool):
+                        raise ValueError
+                    if not controller.start(**data):
+                        return self.reply({"error": "已有任务运行中"}, 409)
+                elif self.path == "/api/control/stop":
+                    if data:
+                        raise ValueError
+                    controller.stop()
+                else:
+                    return self.reply({"error": "未知接口"}, 404)
+                self.reply(controller.snapshot())
+            except (ValueError, RecursionError):
+                self.reply({"error": "请检查 JSON 和参数类型、范围"}, 400)
+            except OSError:
+                self.reply({"error": "配置写入或任务操作失败"}, 500)
+
+        def do_GET(self):
+            if not self.allowed():
+                return self.reply({"error": "仅允许本机同源请求"}, 403)
+            url = urlparse(self.path)
+            if url.path in ("/", "/index.html"):
+                return self.send((PROJECT_ROOT / "web/index.html").read_bytes(), "text/html; charset=utf-8")
+            if url.path == "/api/config":
+                return self.reply(public_config(read_config(config_path)))
+            if url.path == "/api/logs":
+                return self.reply(controller.snapshot())
+            if url.path == "/api/dashboard":
+                qs = parse_qs(url.query)
+                return self.reply(query_dashboard_data(
+                    active_db(), qs.get("intent", [None])[0], qs.get("demand", [None])[0],
+                    qs.get("all", ["0"])[0] != "1", qs.get("q", [None])[0], config_path))
+            if url.path == "/api/export/csv":
+                path = active_db()
+                with TemporaryDirectory(dir=PROJECT_ROOT) as folder, LeadStore(":memory:") as store:
+                    if path.exists():
+                        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as source:
+                            if source.execute("SELECT 1 FROM sqlite_master WHERE name='leads'").fetchone():
+                                source.backup(store.db)
+                    csv = Path(folder) / "leads.csv"
+                    store.export_leads_csv(csv)
+                    return self.send(csv.read_bytes(), "text/csv; charset=utf-8")
+            if url.path.startswith("/screenshots/"):
+                candidate = (root / url.path.removeprefix("/screenshots/")).resolve()
+                if not candidate.is_relative_to(root):
+                    return self.send_error(403)
+                if candidate.is_file() and candidate.suffix.lower() in (".png", ".jpg", ".jpeg"):
+                    return self.send(candidate.read_bytes(), "image/png" if candidate.suffix.lower() == ".png" else "image/jpeg")
+            self.send_error(404)
+
+    class Server(ThreadingHTTPServer):
+        def server_close(self):
+            controller.stop()
+            super().server_close()
+
+    return Server((host, port), Handler)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="小红书获客 Agent 本地线索看板")
-    parser.add_argument("--config", type=str, default=None, help="配置文件路径（默认 config.json）")
-    parser.add_argument("--db", type=str, default=None, help="指定 SQLite 数据库路径（默认按配置，不存在时自动回退 mock 库）")
-    parser.add_argument("--host", type=str, default=None, help="监听地址")
-    parser.add_argument("--port", type=int, default=None, help="监听端口")
+def main():
+    parser = argparse.ArgumentParser(description="小红书获客总控台")
+    parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--db")
+    parser.add_argument("--host")
+    parser.add_argument("--port", type=int)
     args = parser.parse_args()
-
-    cfg = _load_config_dict(Path(args.config) if args.config else None)
-    db_path = _resolve_path(args.db or cfg.get("storage", {}).get("db_path", "data/xhs_leads.db"))
-    if not args.db and not db_path.exists():
-        mock_db = _resolve_path("data/xhs_leads_mock.db")
-        if mock_db.exists():
-            db_path = mock_db
-    screenshot_dir = _resolve_path(cfg.get("storage", {}).get("screenshot_dir", "screenshots"))
-    host = args.host or cfg.get("dashboard", {}).get("host", "127.0.0.1")
-    port = args.port or int(cfg.get("dashboard", {}).get("port", 8765))
-
-    server = create_server(db_path=db_path, screenshot_dir=screenshot_dir, host=host, port=port)
-    print(f"小红书获客线索看板已启动: http://{host}:{port}")
-    print(f"读取数据库: {db_path}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n看板已停止。")
-    finally:
-        server.server_close()
+    cfg = read_config(args.config)
+    storage = cfg["storage"]
+    dashboard = cfg.get("dashboard", {})
+    server = create_server(PROJECT_ROOT / (args.db or storage["db_path"]),
+                           PROJECT_ROOT / storage.get("screenshot_dir", "screenshots"),
+                           args.host or dashboard.get("host", "127.0.0.1"),
+                           args.port or dashboard.get("port", 8765), args.config, follow_mode=not args.db)
+    with server:
+        print(f"小红书获客总控台已启动 http://{server.server_address[0]}:{server.server_port}")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
 
 
 if __name__ == "__main__":

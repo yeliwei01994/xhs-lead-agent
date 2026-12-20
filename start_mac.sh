@@ -10,14 +10,14 @@ if [[ ! -f "config.json" ]]; then
   exit 0
 fi
 
-# 首次在 macOS 上自动编译原生 Vision OCR 与鼠标/滚动辅助工具（后续直接秒启）
+# 首次运行或 Swift 源文件更新时编译
 if [[ "$(uname -s)" == "Darwin" ]]; then
   mkdir -p scripts/bin
-  if [[ -f "scripts/mac_ocr.swift" && ! -x "scripts/bin/mac_ocr" ]]; then
+  if [[ -f "scripts/mac_ocr.swift" && ( ! -x "scripts/bin/mac_ocr" || "scripts/mac_ocr.swift" -nt "scripts/bin/mac_ocr" ) ]]; then
     echo "正在编译 macOS 原生文字识别组件 (Apple Vision OCR)..."
     swiftc -O scripts/mac_ocr.swift -o scripts/bin/mac_ocr
   fi
-  if [[ -f "scripts/mac_input.swift" && ! -x "scripts/bin/mac_input" ]]; then
+  if [[ -f "scripts/mac_input.swift" && ( ! -x "scripts/bin/mac_input" || "scripts/mac_input.swift" -nt "scripts/bin/mac_input" ) ]]; then
     echo "正在编译 macOS 原生操作组件 (CoreGraphics)..."
     swiftc -O scripts/mac_input.swift -o scripts/bin/mac_input
   fi
