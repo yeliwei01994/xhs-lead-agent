@@ -64,7 +64,10 @@ summary{cursor:pointer}details{margin-top:10px;background:#111824}summary b{marg
 <section><div class="row between"><h2>线索池 <small id="count"></small></h2>
 <div class="tools"><input type="search" placeholder="搜索标题、关键词或原因" id="q">
 <select id="intent" aria-label="意向"><option value="all">全部意向</option><option value="high">高意向</option><option value="medium">中意向</option><option value="low">低意向</option></select>
-<select id="demand" aria-label="需求"><option value="all">全部需求</option><option value="token_compute">Token 算力</option><option value="video_compute">视频模型算力</option><option value="both">两者都有</option></select></div></div><div id="leads"></div></section>
+<select id="demand" aria-label="需求"><option value="all">全部需求</option><option value="token_compute">Token 算力</option><option value="video_compute">视频模型算力</option><option value="both">两者都有</option></select></div></div><div id="leads"></div>
+<div class="row between" style="margin-top:14px"><small id="pageInfo"></small><div class="tools">
+<select id="pageSize" aria-label="每页条数"><option value="10" selected>10 条/页</option><option value="20">20 条/页</option><option value="50">50 条/页</option></select>
+<button id="prevPage" disabled>上一页</button><button id="nextPage" disabled>下一页</button></div></div></section>
 <div class="grid"><section><h2>运行记录</h2><div id="runs" class="scroll"></div></section><section><h2>触达记录</h2><div id="actions" class="scroll"></div></section></div>
 </main>
 <script>
@@ -100,9 +103,16 @@ function badge(label,action){
   const s=action?.status
   return '<span class="pill '+(s==='sent'?'good':s==='failed'||s==='paused_risk'?'bad':'')+'" title="'+esc(action?.detail)+'">'+esc(label+' · '+(statusNames[s]||s||'未触达'))+'</span>'
 }
-function showLeads(rows){
+let currentPage=1,totalPages=1
+function showLeads(rows,pg){
   const opened=new Set([...$('leads').querySelectorAll('details[open]')].map(el=>el.dataset.id))
-  $('count').textContent='当前显示 '+rows.length+' 条，最多 200 条'
+  const total=pg?pg.total:rows.length
+  currentPage=pg?pg.page:1
+  totalPages=pg?pg.total_pages:1
+  $('count').textContent='共 '+num(total)+' 条（第 '+currentPage+' / '+totalPages+' 页）'
+  $('pageInfo').textContent=total?'当前显示第 '+((currentPage-1)*(pg?pg.page_size:rows.length)+1)+' - '+((currentPage-1)*(pg?pg.page_size:rows.length)+rows.length)+' 条，共 '+num(total)+' 条':'共 0 条'
+  $('prevPage').disabled=currentPage<=1
+  $('nextPage').disabled=currentPage>=totalPages
   $('leads').innerHTML=rows.map(l=>{
     const link=/^https?:\/\//i.test(l.note_url)?'<a target="_blank" rel="noopener noreferrer" href="'+esc(l.note_url)+'">打开原帖 ↗</a>':''
     const drafts=[['评论',l.suggested_comment],['私信',l.suggested_dm]].map(([name,text])=>'<p>'+esc(text)+'</p><button data-copy="'+esc(text)+'">复制'+name+'</button>').join('')
@@ -121,7 +131,7 @@ function render(d){
   $('funnel').innerHTML=d.funnel.map(f=>'<div class="row between">'+esc(f.label)+'<span>'+num(f.count)+'　<small>'+num(f.rate)+'%</small></span></div><div class="track"><i style="width:'+Math.min(100,100*f.count/Math.max(1,d.funnel[0].count))+'%"></i></div>').join('')
   trend(d.daily_trend)
   $('keywordsTable').innerHTML=table(['来源','扫描','命中','高意向','评论','私信'],d.by_keyword.map(k=>[k.source_section,k.scanned,k.leads,k.high_intent,k.comments_sent,k.dms_sent]))
-  showLeads(d.leads)
+  showLeads(d.leads,d.leads_pagination)
   $('runs').innerHTML=table(['开始时间','模式','状态','扫描','命中','Token','原因'],d.runs.map(r=>[r.started_at.slice(0,19),r.mode,r.status,r.notes_scanned,r.leads_found,r.tokens_used,r.stop_reason]))
   $('actions').innerHTML=table(['时间','对象','渠道','状态','详情'],d.actions.map(a=>[a.created_at.slice(0,19),a.target_user||a.note_id,a.channel,statusNames[a.status]||a.status,a.detail]))
 }
@@ -137,7 +147,7 @@ function runtime({runtime:r,logs}){
 }
 async function refresh(){
   const id=++version
-  const qs=new URLSearchParams(['intent','demand','q'].map(k=>[k,$(k).value]))
+  const qs=new URLSearchParams([...['intent','demand','q'].map(k=>[k,$(k).value]),['page',String(currentPage)],['page_size',$('pageSize').value]])
   const [data,logs]=await Promise.all([api('dashboard?'+qs),api('logs')])
   if(id!==version)return
   render(data);runtime(logs)
@@ -190,7 +200,10 @@ for(const action of ['start','stop'])$(action).onclick=()=>run(async()=>{
 })
 $('refresh').onclick=()=>run(refresh)
 let timer
-for(const k of ['intent','demand','q'])$(k).oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>run(refresh),220)}
+for(const k of ['intent','demand','q'])$(k).oninput=()=>{currentPage=1;clearTimeout(timer);timer=setTimeout(()=>run(refresh),220)}
+$('pageSize').onchange=()=>{currentPage=1;run(refresh)}
+$('prevPage').onclick=()=>{if(currentPage>1){currentPage--;run(refresh)}}
+$('nextPage').onclick=()=>{if(currentPage<totalPages){currentPage++;run(refresh)}}
 setInterval(()=>{if($('auto').checked)run(refresh)},5000)
 run(async()=>{
   applyConfig(await api('config'))

@@ -70,7 +70,15 @@ def save_config(path, changes):
 
 
 def query_dashboard_data(db_path: Path, intent_level=None, demand_type=None, only_targets=True,
-                         q=None, config_path=CONFIG):
+                         q=None, config_path=CONFIG, page=1, page_size=10):
+    try:
+        page = max(1, int(page))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = min(100, max(1, int(page_size)))
+    except (TypeError, ValueError):
+        page_size = 10
     exists = db_path.exists()
     with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro" if exists else ":memory:",
                                  uri=True)) as db:
@@ -97,10 +105,16 @@ def query_dashboard_data(db_path: Path, intent_level=None, demand_type=None, onl
                       "pain_points_json", "target_users_json", "suggested_comment", "suggested_dm")
             clauses.append("(" + " OR ".join(f"instr(lower({k}),lower(?))" for k in fields) + ")")
             args.extend([q] * len(fields))
+        where_sql = " AND ".join(clauses)
+        total_leads = db.execute(f"SELECT COUNT(*) FROM leads WHERE {where_sql}", args).fetchone()[0]
+        total_pages = max(1, (total_leads + page_size - 1) // page_size)
+        page = min(page, total_pages)
+        offset = (page - 1) * page_size
         leads = [dict(r) for r in db.execute(f"""
-            SELECT * FROM leads WHERE {' AND '.join(clauses)}
+            SELECT * FROM leads WHERE {where_sql}
             ORDER BY CASE intent_level WHEN 'high' THEN 1 WHEN 'medium' THEN 2
-                WHEN 'low' THEN 3 ELSE 4 END, created_at DESC LIMIT 200""", args)]
+                WHEN 'low' THEN 3 ELSE 4 END, created_at DESC LIMIT ? OFFSET ?""",
+            [*args, page_size, offset])]
         index = {}
         for lead in leads:
             lead["is_target"] = bool(lead["is_target"])
@@ -117,6 +131,7 @@ def query_dashboard_data(db_path: Path, intent_level=None, demand_type=None, onl
                 ORDER BY created_at DESC,rowid DESC""", tuple(index)):
                 index[note].setdefault(channel, dict(status=status, detail=detail))
         result["leads"] = leads
+        result["leads_pagination"] = dict(page=page, page_size=page_size, total=total_leads, total_pages=total_pages)
         result["runs"] = [dict(r) for r in db.execute("SELECT * FROM runs ORDER BY started_at DESC LIMIT 20")]
         result["actions"] = [dict(r) for r in db.execute("SELECT * FROM actions ORDER BY created_at DESC LIMIT 50")]
         return result
@@ -341,7 +356,8 @@ def create_server(db_path: Path, screenshot_dir: Path, host="127.0.0.1", port=87
                 qs = parse_qs(url.query)
                 return self.reply(query_dashboard_data(
                     active_db(), qs.get("intent", [None])[0], qs.get("demand", [None])[0],
-                    qs.get("all", ["0"])[0] != "1", qs.get("q", [None])[0], config_path))
+                    qs.get("all", ["0"])[0] != "1", qs.get("q", [None])[0], config_path,
+                    qs.get("page", ["1"])[0], qs.get("page_size", ["10"])[0]))
             if url.path == "/api/export/csv":
                 path = active_db()
                 with TemporaryDirectory(dir=PROJECT_ROOT) as folder, LeadStore(":memory:") as store:

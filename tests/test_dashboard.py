@@ -161,4 +161,19 @@ class DashboardTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_leads_pagination(self):
+        self.seed()
+        with LeadStore(self.db) as store:
+            store.save_lead(LeadResult("n2", True, "video_compute", "medium", "视频算力", [], [],
+                                       "回复2", "私信2", source_section="视频", note_title="视频算力"))
+        p1 = self.request("dashboard?page=1&page_size=1")
+        self.assertEqual(len(p1["leads"]), 1)
+        self.assertEqual(p1["leads_pagination"], {"page": 1, "page_size": 1, "total": 2, "total_pages": 2})
+        p2 = self.request("dashboard?page=2&page_size=1")
+        self.assertEqual(len(p2["leads"]), 1)
+        self.assertNotEqual(p1["leads"][0]["note_id"], p2["leads"][0]["note_id"])
+        clamped = self.request("dashboard?page=99&page_size=1")
+        self.assertEqual(clamped["leads_pagination"]["page"], 2)
+
+
 
