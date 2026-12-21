@@ -23,6 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG = PROJECT_ROOT / "config.json"
 EXAMPLE = PROJECT_ROOT / "config.example.json"
 FIELDS = {
+    "platform": "discovery",
     "keywords": "discovery", "max_notes_per_run": "discovery",
     "include_keywords": "prefilter", "exclude_keywords": "prefilter",
     "batch_size": "deepseek", "min_intent_level": "outreach",
@@ -32,7 +33,9 @@ FIELDS = {
 
 
 def read_config(path):
-    return json.loads((path if path.exists() else EXAMPLE).read_text(encoding="utf-8-sig"))
+    cfg = json.loads((path if path.exists() else EXAMPLE).read_text(encoding="utf-8-sig"))
+    cfg.setdefault("discovery", {}).setdefault("platform", "xhs")
+    return cfg
 
 
 def public_config(cfg):
@@ -47,7 +50,9 @@ def save_config(path, changes):
         raise ValueError
     cfg = read_config(path)
     for key, value in changes.items():
-        if key.endswith("keywords"):
+        if key == "platform":
+            valid = value in ("xhs", "douyin")
+        elif key.endswith("keywords"):
             valid = isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)
         elif key in ("dry_run", "enabled"):
             valid = type(value) is bool
@@ -205,28 +210,30 @@ class TaskController:
         self.config_path = config_path
         self.lock = threading.RLock()
         self.lines = deque(maxlen=300)
-        self.process = self.mode = self.dry_run = None
+        self.process = self.mode = self.dry_run = self.platform = None
 
     def snapshot(self):
         with self.lock:
             p = self.process
             code = p.poll() if p else None
             running = p is not None and code is None
-            return dict(runtime=dict(running=running, mode=self.mode, dry_run=self.dry_run,
+            return dict(runtime=dict(running=running, mode=self.mode, platform=self.platform, dry_run=self.dry_run,
                                      pid=p.pid if running else None, exit_code=code), logs=list(self.lines))
 
-    def start(self, mode, dry_run):
+    def start(self, mode, dry_run, platform=None):
         with self.lock:
             if self.process and self.process.poll() is None:
                 return False
-            args = [sys.executable, "-u", "-m", "xhs_agent.runner", "--config", str(self.config_path),
-                    "--mode", mode, "--dry-run" if dry_run else "--live-outreach"]
             cfg = read_config(self.config_path)
+            target_platform = platform or cfg["discovery"].get("platform", "xhs")
+            args = [sys.executable, "-u", "-m", "xhs_agent.runner", "--config", str(self.config_path),
+                    "--mode", mode, "--platform", target_platform,
+                    "--dry-run" if dry_run else "--live-outreach"]
             secrets = [os.getenv("DEEPSEEK_API_KEY", "").strip(), cfg["deepseek"].get("api_key", "")]
             p = subprocess.Popen(args, cwd=PROJECT_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                  encoding="utf-8", errors="replace", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
-            self.process, self.mode, self.dry_run = p, mode, dry_run
-            self.lines.append(f"启动 {mode} · {'演练' if dry_run else '执行'} · PID {p.pid}")
+            self.process, self.mode, self.dry_run, self.platform = p, mode, dry_run, target_platform
+            self.lines.append(f"启动 {target_platform} · {mode} · {'演练' if dry_run else '执行'} · PID {p.pid}")
             threading.Thread(target=self._collect, args=(p, secrets), daemon=True).start()
             return True
 
@@ -325,10 +332,12 @@ def create_server(db_path: Path, screenshot_dir: Path, host="127.0.0.1", port=87
                         saved = save_config(config_path, data)
                     return self.reply(saved)
                 if self.path == "/api/control/start":
-                    if (data.keys() != {"mode", "dry_run"} or data["mode"] not in ("mock", "mac")
-                            or type(data["dry_run"]) is not bool):
+                    extra = data.keys() - {"mode", "dry_run", "platform"}
+                    if (extra or {"mode", "dry_run"} - data.keys() or data["mode"] not in ("mock", "mac")
+                            or type(data["dry_run"]) is not bool
+                            or ("platform" in data and data["platform"] not in ("xhs", "douyin"))):
                         raise ValueError
-                    if not controller.start(**data):
+                    if not controller.start(data["mode"], data["dry_run"], data.get("platform")):
                         return self.reply({"error": "已有任务运行中"}, 409)
                 elif self.path == "/api/control/stop":
                     if data:

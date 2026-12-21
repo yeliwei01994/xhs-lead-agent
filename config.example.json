@@ -11,6 +11,7 @@
     "max_fallback_calls_per_run": 3
   },
   "discovery": {
+    "platform": "xhs",
     "browser": "Google Chrome",
     "modes": ["search_hot", "discover_hot"],
     "keywords": [

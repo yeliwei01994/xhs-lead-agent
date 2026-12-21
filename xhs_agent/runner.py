@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .config import ROOT, load_config
 from .deepseek_client import DeepSeekClient, dump
+from .douyin_vision import DouyinVisionProvider
 from .mac_vision import BudgetStop, MacVisionProvider, MockVisionProvider
 from .models import BudgetState, RiskPauseError
 from .outreach import OutreachExecutor
@@ -30,7 +31,11 @@ def mock_transport(payload):
 
 
 class LeadAgentRunner:
-    def __init__(self, config, mode="mock", inject_risk=False, transport=None, live_deepseek=False):
+    def __init__(self, config, mode="mock", inject_risk=False, transport=None, live_deepseek=False,
+                 platform: str | None = None):
+        self.platform = config["discovery"].get("platform", "xhs") if platform is None else platform
+        if self.platform not in ("xhs", "douyin"):
+            raise ValueError("platform")
         self.cfg = config
         self.mode = mode
         self.inject_risk = inject_risk
@@ -68,7 +73,8 @@ class LeadAgentRunner:
                 else:
                     if not ds["api_key"]:
                         raise ValueError("mac 模式需要 DEEPSEEK_API_KEY")
-                    vision = MacVisionProvider(
+                    provider = DouyinVisionProvider if self.platform == "douyin" else MacVisionProvider
+                    vision = provider(
                         cfg,
                         partial(self.client.plan_fallback_action, budget=budget),
                         is_seen_fn=store.is_note_seen,
@@ -136,6 +142,8 @@ class LeadAgentRunner:
                     # Also pick up any previously saved high-intent leads that haven't been contacted yet.
                     from .models import LeadResult
                     for row in store.list_leads():
+                        if row["note_id"].startswith("dy_") != (self.platform == "douyin"):
+                            continue
                         if not row["is_target"] or row["note_id"] in seen_ids:
                             continue
                         if all(store.has_outreach_for_note(row["note_id"], ch) for ch in cfg["outreach"]["channels"]):
@@ -165,6 +173,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--config")
     parser.add_argument("--mode", choices=["mock", "mac"], default="mock")
+    parser.add_argument("--platform", choices=["xhs", "douyin"], default=None)
     parser.add_argument("--export-dir")
     for flag in ("inject-risk", "enable-outreach", "live-outreach", "dry-run", "live-deepseek"):
         parser.add_argument("--" + flag, action="store_true")
@@ -176,7 +185,8 @@ def main():
         cfg["outreach"]["dry_run"] = False
     if args.dry_run:
         cfg["outreach"]["dry_run"] = True
-    result = LeadAgentRunner(cfg, args.mode, args.inject_risk, live_deepseek=args.live_deepseek).run(args.export_dir)
+    result = LeadAgentRunner(cfg, args.mode, args.inject_risk, live_deepseek=args.live_deepseek,
+                             platform=args.platform).run(args.export_dir)
     print("状态 {status}，扫描 {notes_scanned}，初筛通过 {notes_prefiltered}，"
           "新增线索 {leads_found}，消耗 {tokens_used} Token，兜底 {fallback_calls} 次 {stop_reason}".format(**result))
 

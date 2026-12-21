@@ -12,6 +12,8 @@ def load_config(config_path: str | Path | None = None) -> dict:
     if not path.exists():
         path = ROOT / "config.example.json"
     cfg = json.loads(path.read_text(encoding="utf-8-sig"))
+    if cfg["discovery"].setdefault("platform", "xhs") not in ("xhs", "douyin"):
+        raise ValueError("platform")
     key = os.getenv("DEEPSEEK_API_KEY", "").strip()
     if key:
         cfg["deepseek"]["api_key"] = key

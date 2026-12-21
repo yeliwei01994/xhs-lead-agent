@@ -175,5 +175,19 @@ class DashboardTests(unittest.TestCase):
         clamped = self.request("dashboard?page=99&page_size=1")
         self.assertEqual(clamped["leads_pagination"]["page"], 2)
 
+    def test_platform_switch(self):
+        saved = self.request("config", {"platform": "douyin"})
+        self.assertEqual(saved["platform"], "douyin")
+        self.request("config", {"platform": "invalid"}, 400)
+        self.request("control/start", {"mode": "mock", "dry_run": True, "platform": "invalid"}, 400)
+        self.request("control/start", {"mode": "mock", "dry_run": True, "platform": "douyin"})
+        for _ in range(150):
+            result = self.request("logs")
+            if not result["runtime"]["running"]:
+                break
+            time.sleep(.05)
+        self.assertEqual(result["runtime"]["platform"], "douyin")
+        self.assertEqual(result["runtime"]["exit_code"], 0, result["logs"])
+
 
 

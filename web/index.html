@@ -43,7 +43,8 @@ summary{cursor:pointer}details{margin-top:10px;background:#111824}summary b{marg
 <h1>小红书获客总控台</h1><span class="pill" id="state">连接中</span></div>
 <div class="tools"><small id="time"></small><label><input type="checkbox" id="auto" checked>5 秒自动刷新</label><button id="refresh">刷新</button><a href="/api/export/csv">↓ 导出 CSV</a></div></header>
 <div id="error" role="alert"></div>
-<section class="row between"><div class="tools"><select id="mode" aria-label="运行模式"><option value="mock">模拟运行</option><option value="mac">真实运行 · Mac</option></select>
+<section class="row between"><div class="tools"><select id="platform" aria-label="平台"><option value="xhs">小红书</option><option value="douyin">抖音</option></select>
+<select id="mode" aria-label="运行模式"><option value="mock">模拟运行</option><option value="mac">真实运行 · Mac</option></select>
 <label><input type="checkbox" id="dry_run" checked>演练（不发送）</label><button class="primary" id="start" disabled>▶ 启动任务</button><button id="stop" disabled>■ 停止</button></div><small id="runtime"></small></section>
 <div class="grid cards" id="cards"></div><div class="grid" id="quota"></div>
 <div class="grid charts"><section><h2>转化漏斗 <small>· 上一步转化率</small></h2><div id="funnel"></div></section>
@@ -60,7 +61,7 @@ summary{cursor:pointer}details{margin-top:10px;background:#111824}summary b{marg
 <label>每日私信上限<input id="max_dms_per_day" type="number" min="0" required></label>
 <label>最低意向<select id="min_intent_level"><option value="high">高</option><option value="medium">中</option><option value="low">低</option></select></label>
 <label>启用触达<input id="enabled" type="checkbox"></label></div>
-<div class="row"><button class="primary" id="save" disabled>保存参数</button><small>同时保存顶部演练开关</small><span id="message"></span></div></form></section></div>
+<div class="row"><button class="primary" id="save" disabled>保存参数</button><small>同时保存顶部平台与演练开关</small><span id="message"></span></div></form></section></div>
 <section><div class="row between"><h2>线索池 <small id="count"></small></h2>
 <div class="tools"><input type="search" placeholder="搜索标题、关键词或原因" id="q">
 <select id="intent" aria-label="意向"><option value="all">全部意向</option><option value="high">高意向</option><option value="medium">中意向</option><option value="low">低意向</option></select>
@@ -139,7 +140,8 @@ let fields=[],version=0
 function runtime({runtime:r,logs}){
   $('state').textContent=r.running?'● 运行中':r.exit_code==null?'○ 空闲':'○ 已结束'
   $('state').className='pill '+(r.running?'good':'')
-  $('runtime').textContent=r.mode?[r.mode,r.dry_run?'演练':'执行',r.running?'PID '+r.pid:'退出码 '+r.exit_code].join(' · '):'等待启动'
+  const pName={xhs:'小红书',douyin:'抖音'}[r.platform]||r.platform
+  $('runtime').textContent=r.mode?[pName,r.mode,r.dry_run?'演练':'执行',r.running?'PID '+r.pid:'退出码 '+r.exit_code].filter(Boolean).join(' · '):'等待启动'
   $('start').disabled=r.running||!fields.length
   $('stop').disabled=!r.running
   const box=$('logs'),text=logs.join('\n')||'等待任务输出…'
@@ -194,7 +196,7 @@ $('leads').onclick=e=>{
   if(e.target.dataset.copy!==undefined)run(async()=>{await navigator.clipboard.writeText(e.target.dataset.copy);e.target.textContent='已复制'})
 }
 for(const action of ['start','stop'])$(action).onclick=()=>run(async()=>{
-  const data=action==='start'?{mode:$('mode').value,dry_run:$('dry_run').checked}:{}
+  const data=action==='start'?{mode:$('mode').value,platform:$('platform').value,dry_run:$('dry_run').checked}:{}
   runtime(await api('control/'+action,data))
   await refresh()
 })

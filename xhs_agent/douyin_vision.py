@@ -1,0 +1,349 @@
+from __future__ import annotations
+
+import json
+import random
+import re
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
+
+from .mac_vision import MacVisionProvider
+from .models import CommentItem, NoteItem, RiskPauseError
+
+BASE = "https://www.douyin.com/"
+NO_DM = "抖音未开放私信入口或受陌生人限制"
+CARDS = 'a[href*="/video/"],a[href*="/note/"],a[href*="modal_id="]'
+COMMENTS = '[data-e2e="comment-item"],.comment-item'
+
+
+class DouyinVisionProvider(MacVisionProvider):
+    def __init__(self, config, fallback_planner=None, is_seen_fn=None):
+        super().__init__(config, fallback_planner, is_seen_fn)
+        self.risk.extend(["请完成验证", "旋转图片", "拖动滑块", "登录即可查看", "验证身份"])
+
+    @staticmethod
+    def _note_id(link):
+        if not link.startswith(BASE):
+            return None
+        url = urlsplit(link)
+        match = re.fullmatch(r"/(?:video|note)/([0-9]+)/?", url.path)
+        ids = parse_qs(url.query).get("modal_id", [])
+        if match:
+            ids.append(match[1])
+        if len(set(ids)) == 1 and re.fullmatch("[0-9]+", ids[0]):
+            return "dy_" + ids[0]
+
+    def _check_focus(self):
+        front = self._apple('tell application "System Events" to get name of first application process whose frontmost is true')
+        url = self._url()
+        lower_url = url.lower()
+        if any(token in lower_url for token in ("login", "passport", "captcha", "verify", "sec-", "risk")):
+            raise RiskPauseError("检测到登录或安全验证页面", "url_risk")
+        if front != "Google Chrome" or not url.startswith(BASE):
+            raise RuntimeError("请将抖音置于主屏 Chrome 前台")
+
+        if self._tab_id is not None:
+            active = self._apple('tell application "Google Chrome" to get id of active tab of front window')
+            if int(active) != self._tab_id:
+                raise RuntimeError("临时标签页已切换，已中止操作")
+
+    def _open(self, url):
+        if not url.startswith(BASE):
+            raise ValueError("无效笔记链接")
+        self._apple(
+            'tell application "Google Chrome"\n'
+            '  activate\n'
+            '  if (count of windows) = 0 then make new window\n'
+            'end tell'
+        )
+        time.sleep(0.6)
+        target = f"tab id {self._tab_id}" if self._tab_id is not None else "active tab"
+        self._apple(f'tell application "Google Chrome" to set URL of {target} of front window to '
+                    + json.dumps(url, ensure_ascii=False))
+        time.sleep(random.uniform(*self.cfg["note_dwell_range_sec"]))
+        self._check_focus()
+        self._guard()
+
+    @contextmanager
+    def _temporary_tab(self, url):
+        if not url.startswith(BASE):
+            raise ValueError("无效链接")
+        tab = int(self._apple('''tell application "Google Chrome"
+            activate
+            if (count of windows) = 0 then make new window
+            tell front window
+                set t to make new tab at end of tabs
+                set active tab index to count of tabs
+                return id of t
+            end tell
+        end tell'''))
+        self._tab_id = tab
+        try:
+            self._open(url)
+            yield
+        finally:
+            self._tab_id = None
+            self._apple(f'''tell application "Google Chrome"
+                repeat with w in windows
+                    if exists (tab id {tab} of w) then
+                        close (tab id {tab} of w)
+                        exit repeat
+                    end if
+                end repeat
+            end tell''')
+
+    def _scroll(self, selector, feed=False):
+        self._check_focus()
+        self._guard()
+        moved = self._js("let el = document.querySelector(" + json.dumps(selector) + ");" + """
+            while (el && !(el.scrollHeight > el.clientHeight && /auto|scroll/.test(getComputedStyle(el).overflowY)))
+                el = el.parentElement
+        """ + ("el ||= document.scrollingElement;" if feed else "") + """
+            if (!el || el.scrollTop + el.clientHeight >= el.scrollHeight - 2) return false
+            el.scrollBy(0, el.clientHeight * .75)
+            return true
+        """)
+        if moved:
+            time.sleep(random.uniform(*self.cfg["scroll_delay_range_sec"]))
+        return moved
+
+    def _scroll_feed(self):
+        return self._scroll(CARDS, feed=True)
+
+    def discover_notes(self):
+        seen = set()
+        count = 0
+        for mode in self.cfg["modes"]:
+            search = mode == "search_hot"
+            terms = list(self.cfg["keywords" if search else "discover_channels"])
+            random.shuffle(terms)
+            for term in terms:
+                print(f"[浏览] 抖音 {term}", flush=True)
+                self._open(BASE + ("search/" + quote(term, safe="") + "?type=video" if search else "hot"))
+                if search:
+                    self._click(["筛选"])
+                    self._click(["最多点赞", "最热"])
+                limit = self.cfg.get("max_feed_scrolls_per_term", 5)
+                for turn in range(limit + 1):
+                    self._check_focus()
+                    self._guard()
+                    cards = self._js("const selector = " + json.dumps(CARDS) + ";" + """
+                        return [...document.querySelectorAll(selector)].filter(a => {
+                            const r = a.getBoundingClientRect()
+                            return a.origin === location.origin && r.width && r.height &&
+                                r.bottom > 0 && r.top < innerHeight && r.left < innerWidth && r.right > 0
+                        }).map(a => [a.href, a.title || a.innerText || a.querySelector('img')?.alt || ''])
+                    """)
+                    print(f"[翻页] 第 {turn+1} 屏，共 {len(cards)} 个链接", flush=True)
+                    for link, title in cards:
+                        nid = self._note_id(link)
+                        if not nid or nid in seen:
+                            continue
+                        seen.add(nid)
+                        if self.is_seen_fn and self.is_seen_fn(nid):
+                            continue
+                        print(f"[进帖] {nid} {title[:24]}", flush=True)
+                        with self._temporary_tab(link):
+                            if self._note_id(self._url()) != nid:
+                                continue
+                            note = self._read_note(nid, title, link, f"douyin:{mode}:{term}")
+                        print(f"[抓取] {nid} 评论 {len(note.comments)} 条", flush=True)
+                        yield note
+                        count += 1
+                        if count >= self.cfg["max_notes_per_run"]:
+                            return
+                    if turn == limit or not self._scroll_feed():
+                        break
+                    print("[滚动] 继续浏览视频", flush=True)
+
+    def _expand_comments(self):
+        self._check_focus()
+        self._guard()
+        if self._js("""
+            if (document.querySelector('[data-e2e="comment-item"],.comment-item')) return false
+            const b = document.querySelector('[data-e2e="feed-comment-icon"],[aria-label="评论"]')
+            b?.click()
+            return !!b
+        """):
+            time.sleep(1)
+
+    def _read_note(self, nid, title, link, source):
+        self._expand_comments()
+        comments = {}
+        author = body = ""
+        limit = self.cfg.get("max_comment_scrolls", 3)
+        cap = self.cfg["max_comments_per_note"]
+        for turn in range(limit + 1):
+            self._check_focus()
+            blocks, path = self._guard(keep=True)
+            if self._note_id(self._url()) != nid:
+                raise RuntimeError("视频已切换")
+            data = self._js("const selector = " + json.dumps(COMMENTS) + ";" + """
+                const text = (root, sel) => root.querySelector(sel)?.innerText.trim() || ''
+                return {
+                    title:text(document,'[data-e2e="video-title"],h1'),
+                    body:text(document,'[data-e2e="video-desc"],[data-e2e="video-info-detail"]'),
+                    author:text(document,'[data-e2e="video-author-name"],[data-e2e="user-info"] a'),
+                    comments:[...document.querySelectorAll(selector)].map(c =>
+                        [c.dataset.commentId || c.id, text(c,'a[href*="/user/"]'),
+                         text(c,'[data-e2e="comment-level-1"],[data-e2e="comment-content"],.comment-content')])
+                }
+            """) or {}
+            title = data.get("title") or title
+            body = data.get("body") or body
+            author = data.get("author") or author
+            for cid, name, content in data.get("comments", []):
+                if name and content:
+                    key = cid or (name, content)
+                    comments.setdefault(key, CommentItem(cid or str(len(comments)), name, content))
+            if turn == limit or len(comments) >= cap or not self._scroll(COMMENTS):
+                break
+            Path(path).unlink(missing_ok=True)
+            print("[滚动] 读取更多评论", flush=True)
+        if not body and not comments:
+            width, height, _ = self._image_scale(path)
+            panel = sorted((b for b in blocks if b.x >= width*.42 and b.y >= height*.08),
+                           key=lambda b: (b.y, b.x))
+            split = next((i for i, b in enumerate(panel) if "评论" in b.text), len(panel))
+            body = "\n".join(b.text for b in panel[:split])
+            tail = panel[split+1:]
+            for i, (a, b) in enumerate(zip(tail[::2], tail[1::2])):
+                comments[i] = CommentItem(str(i), a.text.strip(), b.text.strip())
+        return NoteItem(nid, title, body, author, source, link, path, list(comments.values())[:cap])
+
+    def _compose(self, lead, message, user=None):
+        def verify():
+            self._check_focus()
+            self._guard()
+            if user is None:
+                self._verify_note(lead)
+            else:
+                self._verify_recipient(user)
+
+        verify()
+        scope = ('[data-e2e="comment-input"],.comment-input,[class*="commentInput"]'
+                 if user is None else '[data-e2e="chat-input"],.chat-input,.im-input,[class*="chatInput"]')
+        editor = "const scope = " + json.dumps(scope) + ";" + """
+            const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
+            const fields = [...document.querySelectorAll('textarea,[contenteditable="true"]')]
+                .filter(e => visible(e) && !e.disabled && !e.readOnly &&
+                    !e.closest('form[role="search"],[class*="search"],[role="searchbox"]'))
+            const candidates = fields.filter(e => e.closest(scope))
+            const field = candidates.length === 1 ? candidates[0] :
+                (fields.length === 1 && fields[0] === document.activeElement ? fields[0] : null)
+        """
+        if not message.strip() or not self._js(editor + """
+            if (!field) return false
+            field.focus()
+            if (document.activeElement !== field) return false
+            if ('value' in field) field.value = ''
+            else field.textContent = ''
+            field.dispatchEvent(new Event('input',{bubbles:true}))
+            return document.activeElement === field
+        """):
+            raise RuntimeError("无法确认输入框")
+        self._run("pbcopy", stdin=message)
+        self._check_focus()
+        self._apple('tell application "System Events" to keystroke "v" using command down')
+        time.sleep(.6)
+        read = editor + """
+            return field && document.activeElement === field ? (field.value ?? field.innerText).trim() : null
+        """
+        verify()
+        if self._js(read) != message.strip():
+            raise RuntimeError("输入框内容与待发草稿不一致，已中止发送")
+        result = self._js(editor + "const expected = " + json.dumps(message.strip()) + ";" + r"""
+            if (!field || field !== document.activeElement ||
+                (field.value ?? field.innerText).trim() !== expected) return 'invalid'
+            const container = field.closest(scope) || field.closest('form') || field.parentElement
+            if (!container) return 'invalid'
+            const buttons = [...container.querySelectorAll('button,[role="button"],.send-btn,[data-e2e="comment-post"],[data-e2e="comment-post-button"]')]
+                .filter(b => visible(b) && (b.innerText.trim() === '发送' || b.ariaLabel === '发送'))
+            if (!buttons.length) return 'missing'
+            const [b] = buttons
+            if (buttons.length !== 1 || b.disabled || b.matches('[aria-disabled=true],.disabled')) return 'invalid'
+            b.click()
+            return 'clicked'
+        """)
+        if result != "clicked":
+            raise RuntimeError("无法在当前输入区域确认发送按钮")
+        for _ in range(3):
+            time.sleep(.8)
+            self._check_focus()
+            self._guard()
+            if self._js(editor + "return field ? (field.value ?? field.innerText).trim() : null") == "":
+                return
+        raise RuntimeError("无法确认已成功提交")
+
+    def post_comment(self, lead, message):
+        with self._temporary_tab(lead.note_url):
+            self._verify_note(lead)
+            self._expand_comments()
+            if not self._js("""
+                const box = document.querySelector('[data-e2e="comment-input"],.comment-input')
+                box?.click()
+                return !!box
+            """):
+                self._click(["留下你的精彩评论", "说点什么"])
+            self._verify_note(lead)
+            self._compose(lead, message)
+
+    def _verify_recipient(self, user):
+        self._check_focus()
+        self._guard()
+        if self._note_id(self._url()) or not user.strip():
+            raise RuntimeError("无法确认已离开视频页并进入目标私信")
+        status = self._js("const user = " + json.dumps(user) + ";" + r"""
+            if (/无法发送私信|不能发送私信|仅允许互关|陌生人消息限制|对方设置了隐私/.test(document.body.innerText))
+                return 'restricted'
+            const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
+            const headers = [...document.querySelectorAll('[data-e2e="chat-header"],.chat-header,.im-header,.conversation-header,[class*="chatHeader"]')].filter(visible)
+            if (headers.length !== 1) return false
+            return headers[0].innerText.split('\n').some(line => line.trim() === user)
+        """)
+        if status == "restricted":
+            raise RuntimeError(NO_DM)
+        if not status:
+            raise RuntimeError("无法在私信顶栏确认收件人")
+
+    def send_dm(self, lead, user, message):
+        with self._temporary_tab(lead.note_url):
+            self._verify_note(lead)
+            snippet = (getattr(lead, "matched_comment", "") or "").strip()
+            if snippet:
+                self._expand_comments()
+            self._verify_note(lead)
+            self._guard()
+            href = self._js("const [user, snippet] = " + json.dumps([user, snippet]) + ";" + """
+                const links = [...document.querySelectorAll('a[href*="/user/"]')].filter(a =>
+                    a.origin === location.origin && a.pathname.startsWith('/user/') &&
+                    a.innerText.trim() === user && (!snippet ||
+                    a.closest('[data-e2e="video-author-name"],[data-e2e="user-info"]') ||
+                    a.closest('[data-e2e="comment-item"],.comment-item')?.innerText.includes(snippet)))
+                return new Set(links.map(a => a.pathname)).size === 1 ? links[0].href : null
+            """)
+            if not href or not href.startswith(BASE + "user/"):
+                raise RuntimeError(NO_DM)
+            self._open(href)
+            if urlsplit(self._url()).path != urlsplit(href).path:
+                raise RuntimeError("无法确认目标用户主页")
+            if not self._js("""
+                const buttons = [...document.querySelectorAll('button,a,[role="button"],span')]
+                    .filter(b => b.getClientRects().length && !b.disabled &&
+                        b.getAttribute('aria-disabled') !== 'true' && b.innerText.trim() === '私信')
+                const targets = new Set(buttons.map(b => b.closest('button,a,[role="button"]') || b))
+                if (targets.size !== 1) return false
+                const [b] = targets
+                if (b.disabled || b.getAttribute('aria-disabled') === 'true') return false
+                if (b.tagName === 'A') {
+                    if (b.origin !== location.origin) return false
+                    b.target = '_self'
+                }
+                b.click()
+                return true
+            """):
+                raise RuntimeError(NO_DM)
+            time.sleep(1.5)
+            self._verify_recipient(user)
+            self._compose(lead, message, user)
