@@ -222,70 +222,93 @@ class DouyinVisionProvider(MacVisionProvider):
                 self._verify_recipient(user)
 
         verify()
-        scope = ('[data-e2e="comment-input"],.comment-input,[class*="commentInput"]'
-                 if user is None else '[data-e2e="chat-input"],.chat-input,.im-input,[class*="chatInput"]')
-        editor = "const scope = " + json.dumps(scope) + ";" + """
+        scope = (
+            '[data-e2e="comment-input"],.comment-input,[class*="comment-input"],[class*="commentInput"],[class*="DraftEditor"],.public-DraftEditor-content'
+            if user is None else '[data-e2e="chat-input"],.chat-input,.im-input,[class*="chatInput"],[class*="chat-input"]'
+        )
+        editor = "const scope = " + json.dumps(scope) + ";" + r"""
             const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
+            const isSearch = e => !!e.closest('form[role="search"],[class*="search"],[role="searchbox"]')
             const fields = [...document.querySelectorAll('textarea,[contenteditable="true"]')]
-                .filter(e => visible(e) && !e.disabled && !e.readOnly &&
-                    !e.closest('form[role="search"],[class*="search"],[role="searchbox"]'))
-            const candidates = fields.filter(e => e.closest(scope))
-            const field = candidates.length === 1 ? candidates[0] :
-                (fields.length === 1 && fields[0] === document.activeElement ? fields[0] : null)
+                .filter(e => visible(e) && !e.disabled && !e.readOnly && !isSearch(e))
+            const active = document.activeElement
+            const activeEditor = active && (active.matches?.('textarea,[contenteditable="true"]')
+                ? active : active.closest?.('[contenteditable="true"]'))
+            const candidates = fields.filter(e => e.matches?.(scope) || e.closest(scope))
+            const field = (activeEditor && visible(activeEditor) && !isSearch(activeEditor))
+                ? activeEditor
+                : (candidates.length ? candidates[0] : (fields.length === 1 ? fields[0] : null))
         """
-        if not message.strip() or not self._js(editor + """
+        if not message.strip() or not self._js(editor + r"""
             if (!field) return false
+            field.click()
             field.focus()
-            if (document.activeElement !== field) return false
-            if ('value' in field) field.value = ''
-            else field.textContent = ''
-            field.dispatchEvent(new Event('input',{bubbles:true}))
-            return document.activeElement === field
+            return document.activeElement === field || field.contains(document.activeElement)
         """):
             raise RuntimeError("无法确认输入框")
+        time.sleep(0.4)
+        # Clear via keyboard (safe for React/Draft.js contenteditable editors).
+        self._apple('tell application "System Events" to keystroke "a" using command down')
+        self._apple('tell application "System Events" to key code 51')
+        time.sleep(0.2)
         self._run("pbcopy", stdin=message)
         self._check_focus()
         self._apple('tell application "System Events" to keystroke "v" using command down')
-        time.sleep(.6)
-        read = editor + """
-            return field && document.activeElement === field ? (field.value ?? field.innerText).trim() : null
+        time.sleep(0.8)
+        read = editor + r"""
+            const ok = field && (document.activeElement === field || field.contains(document.activeElement))
+            return ok ? (field.value ?? field.innerText).trim() : null
         """
         verify()
-        if self._js(read) != message.strip():
-            raise RuntimeError("输入框内容与待发草稿不一致，已中止发送")
+        actual = self._js(read)
+        if actual != message.strip():
+            raise RuntimeError(f"输入框内容与待发草稿不一致（实际：{str(actual)[:20]}），已中止发送")
         result = self._js(editor + "const expected = " + json.dumps(message.strip()) + ";" + r"""
-            if (!field || field !== document.activeElement ||
-                (field.value ?? field.innerText).trim() !== expected) return 'invalid'
-            const container = field.closest(scope) || field.closest('form') || field.parentElement
-            if (!container) return 'invalid'
-            const buttons = [...container.querySelectorAll('button,[role="button"],.send-btn,[data-e2e="comment-post"],[data-e2e="comment-post-button"]')]
-                .filter(b => visible(b) && (b.innerText.trim() === '发送' || b.ariaLabel === '发送'))
+            const ok = field && (document.activeElement === field || field.contains(document.activeElement))
+            if (!ok || (field.value ?? field.innerText).trim() !== expected) return 'invalid'
+            const container = field.closest(scope)?.parentElement || field.closest('form') || field.parentElement
+            if (!container) return 'missing'
+            const direct = [...container.querySelectorAll('[data-e2e="comment-post"],[data-e2e="comment-post-button"],.send-btn')]
+                .filter(b => visible(b) && !b.disabled && !b.matches('[aria-disabled=true],.disabled'))
+            const byText = [...container.querySelectorAll('button,[role="button"],span')]
+                .filter(b => visible(b) && (b.innerText.trim() === '发送' || b.ariaLabel === '发送')
+                    && !b.disabled && !b.matches('[aria-disabled=true],.disabled'))
+            const buttons = direct.length ? direct : byText
             if (!buttons.length) return 'missing'
-            const [b] = buttons
-            if (buttons.length !== 1 || b.disabled || b.matches('[aria-disabled=true],.disabled')) return 'invalid'
+            const b = buttons[0]
             b.click()
             return 'clicked'
         """)
-        if result != "clicked":
+        if result == "invalid":
             raise RuntimeError("无法在当前输入区域确认发送按钮")
-        for _ in range(3):
-            time.sleep(.8)
+        if result == "missing":
+            # Douyin comment/chat composer submits on Enter when no explicit text send button is rendered.
+            verify()
+            if self._js(read) != message.strip():
+                raise RuntimeError("发送前草稿校验不一致，已中止发送")
+            self._apple('tell application "System Events" to key code 36')
+        for _ in range(5):
+            time.sleep(0.8)
             self._check_focus()
             self._guard()
-            if self._js(editor + "return field ? (field.value ?? field.innerText).trim() : null") == "":
+            remaining = self._js(editor + "return field ? (field.value ?? field.innerText).trim() : null")
+            if remaining == "" or remaining is None:
+                print(f"[发送成功] 抖音{'私信 ' + user if user else '评论'}：{message[:24]}", flush=True)
                 return
-        raise RuntimeError("无法确认已成功提交")
+        raise RuntimeError("发送后输入框未清空，无法确认已成功提交")
 
     def post_comment(self, lead, message):
+        print(f"[自动评论] 抖音正在打开视频 {lead.note_id} 准备留言：{message[:20]}", flush=True)
         with self._temporary_tab(lead.note_url):
             self._verify_note(lead)
             self._expand_comments()
-            if not self._js("""
-                const box = document.querySelector('[data-e2e="comment-input"],.comment-input')
-                box?.click()
-                return !!box
+            if not self._js(r"""
+                const box = document.querySelector('[data-e2e="comment-input"],.comment-input,[class*="comment-input"],.public-DraftEditor-content')
+                if (box) { box.click(); box.focus?.(); return true }
+                return false
             """):
-                self._click(["留下你的精彩评论", "说点什么"])
+                self._click(["善语结善缘", "留下你的精彩评论", "说点什么"])
+            time.sleep(0.8)
             self._verify_note(lead)
             self._compose(lead, message)
 
