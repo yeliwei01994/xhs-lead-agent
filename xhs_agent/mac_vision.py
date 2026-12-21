@@ -71,13 +71,14 @@ class MockVisionProvider(VisionProvider):
 
 
 class MacVisionProvider(VisionProvider):
-    def __init__(self, config, fallback_planner=None):
+    def __init__(self, config, fallback_planner=None, is_seen_fn=None):
         self.cfg = config["discovery"]
         self.risk = config["prefilter"]["risk_popup_keywords"] + [
             "验证码", "请先登录", "滑块验证", "登录后查看", "安全校验", "拼图", "登录/注册"
         ]
         self.folder = ROOT / config["storage"]["screenshot_dir"]
         self.planner = fallback_planner
+        self.is_seen_fn = is_seen_fn
         self._tab_id = None
 
     def _run(self, *args, stdin=None):
@@ -195,7 +196,10 @@ class MacVisionProvider(VisionProvider):
         seen = set()
         for mode in self.cfg["modes"]:
             search = mode == "search_hot"
-            for term in self.cfg["keywords" if search else "discover_channels"]:
+            terms = list(self.cfg["keywords" if search else "discover_channels"])
+            if len(terms) > 1:
+                random.shuffle(terms)
+            for term in terms:
                 url = "https://www.xiaohongshu.com/" + (
                     "search_result?keyword=" + quote(term) + "&source=web_search_result_notes" if search else "explore")
                 print(f"[浏览] 正在打开{'搜索' if search else '频道'}：{term}", flush=True)
@@ -213,6 +217,7 @@ class MacVisionProvider(VisionProvider):
 
                 limit = self.cfg.get("max_feed_scrolls_per_term", 5)
                 stale = 0
+                term_seen_ids = set()
                 for turn in range(limit + 1):
                     self._check_focus()
                     self._guard()
@@ -224,12 +229,28 @@ class MacVisionProvider(VisionProvider):
                               || a.innerText || a.querySelector('img')?.alt || ''])
                     """)
                     fresh = {}
+                    skipped_old = 0
+                    new_on_page = 0
                     for link, title in cards:
                         nid = self._note_id(link)
-                        if nid and nid not in seen and (nid not in fresh or "xsec_token=" in link):
+                        if not nid:
+                            continue
+                        if nid not in term_seen_ids:
+                            term_seen_ids.add(nid)
+                            new_on_page += 1
+                        if nid in seen:
+                            continue
+                        if self.is_seen_fn and self.is_seen_fn(nid):
+                            skipped_old += 1
+                            continue
+                        if nid not in fresh or "xsec_token=" in link:
                             fresh[nid] = link, title
-                    print(f"[翻页] 第 {turn + 1} 屏发现 {len(fresh)} 篇新笔记（累计 {len(seen)}/{self.cfg['max_notes_per_run']}）", flush=True)
-                    stale = 0 if fresh else stale + 1
+                    print(
+                        f"[翻页] 第 {turn + 1} 屏发现 {len(fresh)} 篇未读新笔记"
+                        f"（跳过 {skipped_old} 篇已看，本轮累计 {len(seen)}/{self.cfg['max_notes_per_run']}）",
+                        flush=True,
+                    )
+                    stale = 0 if new_on_page else stale + 1
                     for nid, (link, title) in fresh.items():
                         seen.add(nid)
                         print(f"[进帖] 打开笔记 {nid[:8]}：{title[:24]}", flush=True)

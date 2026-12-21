@@ -68,7 +68,11 @@ class LeadAgentRunner:
                 else:
                     if not ds["api_key"]:
                         raise ValueError("mac 模式需要 DEEPSEEK_API_KEY")
-                    vision = MacVisionProvider(cfg, partial(self.client.plan_fallback_action, budget=budget))
+                    vision = MacVisionProvider(
+                        cfg,
+                        partial(self.client.plan_fallback_action, budget=budget),
+                        is_seen_fn=store.is_note_seen,
+                    )
                 executor = OutreachExecutor(cfg, store, vision,
                                             (lambda _: None) if self.mode == "mock" else time.sleep)
                 pf = cfg["prefilter"]
