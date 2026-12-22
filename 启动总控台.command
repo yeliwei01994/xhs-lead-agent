@@ -27,7 +27,7 @@ if python3 -c "import socket, sys; s=socket.socket(); rc=s.connect_ex(('127.0.0.
   exit 1
 fi
 
-python3 -m xhs_agent.dashboard --config config.json --host 127.0.0.1 --port 8765 &
+python3 -m xhs_agent.dashboard --config config.json --host 0.0.0.0 --port 8765 &
 SERVER_PID=$!
 trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT INT TERM
 
@@ -38,6 +38,15 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     exit 1
   fi
   if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/config', timeout=1)" >/dev/null 2>&1; then
+    LAN_IP="$(python3 -c 'from xhs_agent.dashboard import detect_lan_ips; ips = detect_lan_ips(); print(ips[0] if ips else "")' 2>/dev/null || true)"
+    echo "===================================================="
+    echo "本机访问：http://127.0.0.1:8765"
+    if [[ -n "$LAN_IP" ]]; then
+      echo "Windows 同局域网访问：http://${LAN_IP}:8765"
+    fi
+    echo "提示：在 Windows 浏览器打开上面的局域网地址即可看数据和控制；"
+    echo "      Mac 端可关闭总控台标签页，让浏览器全屏刷小红书/抖音。"
+    echo "===================================================="
     open "http://127.0.0.1:8765"
     break
   fi

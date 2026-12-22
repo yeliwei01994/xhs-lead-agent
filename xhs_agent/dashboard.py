@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -269,10 +271,44 @@ def unique_object(pairs):
     return obj
 
 
+def _is_lan_ip(value: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(value.strip("[]"))
+    except ValueError:
+        return False
+    return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
+
+
+def _is_lan_host(hostname: str) -> bool:
+    name = hostname.strip().lower()
+    if name in ("localhost", "127.0.0.1", "::1"):
+        return True
+    if name.endswith(".local") and len(name) > 6 and "/" not in name and " " not in name:
+        return True
+    return _is_lan_ip(name)
+
+
+def detect_lan_ips() -> list[str]:
+    found: list[str] = []
+    for target in (("10.255.255.255", 1), ("192.168.255.255", 1), ("8.8.8.8", 80)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(target)
+            ip = sock.getsockname()[0]
+            if _is_lan_ip(ip) and not ip.startswith("127.") and ip not in found:
+                found.append(ip)
+        except OSError:
+            pass
+        finally:
+            sock.close()
+    return found
+
+
 def create_server(db_path: Path, screenshot_dir: Path, host="127.0.0.1", port=8765,
                   config_path=CONFIG, follow_mode=False):
-    if host not in ("localhost", "127.0.0.1"):
-        raise ValueError("仅支持本机地址")
+    if host not in ("localhost", "127.0.0.1", "0.0.0.0") and not _is_lan_ip(host):
+        raise ValueError("仅支持本机或局域网地址")
+    allow_lan = host == "0.0.0.0" or (host not in ("localhost", "127.0.0.1") and _is_lan_ip(host))
     config_path = Path(config_path).resolve()
     root = screenshot_dir.resolve()
     controller = TaskController(config_path)
@@ -307,10 +343,21 @@ def create_server(db_path: Path, screenshot_dir: Path, host="127.0.0.1", port=87
             self.send(json.dumps(data, ensure_ascii=False).encode(), "application/json; charset=utf-8", status)
 
         def allowed(self):
-            host_header = self.headers.get("Host", "")
+            peer_ip = self.client_address[0] if self.client_address else ""
+            if not _is_lan_ip(peer_ip):
+                return False
+            host_header = self.headers.get("Host", "").strip()
             port = self.server.server_port
-            return (host_header in (f"localhost:{port}", f"127.0.0.1:{port}")
-                    and self.headers.get("Origin", "http://" + host_header) == "http://" + host_header)
+            if ":" not in host_header:
+                return False
+            host_name, port_str = host_header.rsplit(":", 1)
+            if port_str != str(port):
+                return False
+            if allow_lan:
+                host_ok = _is_lan_host(host_name)
+            else:
+                host_ok = host_name in ("localhost", "127.0.0.1")
+            return host_ok and self.headers.get("Origin", "http://" + host_header) == "http://" + host_header
 
         def do_POST(self):
             if not self.allowed():
@@ -408,7 +455,12 @@ def main():
                            args.host or dashboard.get("host", "127.0.0.1"),
                            args.port or dashboard.get("port", 8765), args.config, follow_mode=not args.db)
     with server:
-        print(f"小红书获客总控台已启动 http://{server.server_address[0]}:{server.server_port}")
+        bind_host, bind_port = server.server_address
+        local_url = f"http://127.0.0.1:{bind_port}" if bind_host == "0.0.0.0" else f"http://{bind_host}:{bind_port}"
+        print(f"小红书 & 抖音获客总控台已启动（本机）：{local_url}", flush=True)
+        if bind_host == "0.0.0.0":
+            for ip in detect_lan_ips():
+                print(f"同一局域网 Windows 访问地址：http://{ip}:{bind_port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

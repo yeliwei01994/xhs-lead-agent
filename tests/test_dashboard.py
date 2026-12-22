@@ -189,5 +189,39 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(result["runtime"]["platform"], "douyin")
         self.assertEqual(result["runtime"]["exit_code"], 0, result["logs"])
 
+    def test_lan_access(self):
+        with self.assertRaises(ValueError):
+            create_server(self.db, self.db.parent, host="8.8.8.8", port=0, config_path=self.config)
+        lan_server = create_server(self.db, self.db.parent, host="0.0.0.0", port=0, config_path=self.config)
+        self.addCleanup(lan_server.server_close)
+        thread = threading.Thread(target=lan_server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(lan_server.shutdown)
+        port = lan_server.server_port
+
+        def send(method, path, headers, body=None):
+            conn = HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                conn.request(method, path, body, headers)
+                res = conn.getresponse()
+                res.read()
+                return res.status
+            finally:
+                conn.close()
+
+        self.assertEqual(send("GET", "/api/config", {"Host": f"192.168.1.20:{port}"}), 200)
+        self.assertEqual(send("GET", "/api/config", {"Host": f"kelly-mac.local:{port}"}), 200)
+        self.assertEqual(send("POST", "/api/config", {
+            "Host": f"192.168.1.20:{port}",
+            "Origin": f"http://192.168.1.20:{port}",
+            "Content-Type": "application/json",
+        }, json.dumps({"max_dms_per_day": 0}).encode()), 200)
+        self.assertEqual(send("GET", "/api/config", {"Host": f"evil.example:{port}"}), 403)
+        self.assertEqual(send("POST", "/api/config", {
+            "Host": f"192.168.1.20:{port}",
+            "Origin": "http://evil.example",
+            "Content-Type": "application/json",
+        }, json.dumps({"max_dms_per_day": 0}).encode()), 403)
+
 
 
