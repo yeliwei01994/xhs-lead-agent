@@ -351,8 +351,8 @@ class DouyinVisionProvider(MacVisionProvider):
                 ? active : active.closest?.('[contenteditable]:not([contenteditable="false"]),[role="textbox"]'))
             const candidates = fields.filter(e => e.matches?.(scope) || e.closest(scope))
                 .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left || b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
-            const rightFields = fields.filter(e => e.getBoundingClientRect().left >= window.innerWidth * 0.65)
-                .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
+            const rightFields = fields.filter(e => e.getBoundingClientRect().left >= window.innerWidth * 0.52)
+                .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left || b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
             const field = (activeEditor && visible(activeEditor) && !isExcluded(activeEditor))
                 ? activeEditor
                 : (candidates[0] || rightFields[0] || (fields.length === 1 ? fields[0] : null))
@@ -437,26 +437,15 @@ class DouyinVisionProvider(MacVisionProvider):
                 if (e.closest('[class*="danmu"],[class*="barrage"],[class*="bullet"],xg-controls')) return false
                 if (/弹幕/.test(e.placeholder || e.getAttribute('aria-label') || e.innerText || '')) return false
                 const r = e.getBoundingClientRect()
-                return r.width > 10 && r.height > 10 && r.left >= window.innerWidth * 0.65 && r.top >= window.innerHeight * 0.55
+                return r.width > 10 && r.height > 10 && r.left >= window.innerWidth * 0.52 && r.top >= window.innerHeight * 0.55
             }
-            const fireClick = el => {
-                for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'])
-                    el.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window}))
-                el.focus?.()
-            }
-            const direct = [...document.querySelectorAll('[data-e2e="comment-input"],.comment-input,[class*="comment-input"],.public-DraftEditor-content,[contenteditable]:not([contenteditable="false"]),textarea')]
+            const direct = [...document.querySelectorAll('.public-DraftEditor-content,[contenteditable]:not([contenteditable="false"]),textarea')]
                 .filter(inView)
-                .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
+                .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left || b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
             if (direct.length) {
-                fireClick(direct[0])
-                return true
-            }
-            const byText = [...document.querySelectorAll('div,span,p,input,textarea')]
-                .filter(e => inView(e) && /留下你的精彩评论|善语结善缘|说点什么/.test((e.innerText || e.placeholder || '').trim()))
-                .sort((a, b) => a.getBoundingClientRect().height - b.getBoundingClientRect().height)
-            if (byText.length) {
-                fireClick(byText[0])
-                return true
+                direct[0].click()
+                direct[0].focus?.()
+                return document.activeElement === direct[0] || direct[0].contains(document.activeElement)
             }
             return false
         """):
