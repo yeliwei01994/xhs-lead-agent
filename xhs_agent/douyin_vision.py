@@ -228,32 +228,46 @@ class DouyinVisionProvider(MacVisionProvider):
         self._check_focus()
         self._guard()
         status = self._js(r"""
-            const visible = e => e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
-            if (visible(document.querySelector('[data-e2e="comment-input"],.comment-input,.public-DraftEditor-content')))
+            const inView = e => {
+                if (!e) return false
+                const s = getComputedStyle(e)
+                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false
+                const r = e.getBoundingClientRect()
+                return r.width > 10 && r.height > 10 && r.left >= 0 && r.right <= window.innerWidth + 10
+                    && r.top >= 0 && r.bottom <= window.innerHeight + 10
+            }
+            if (inView(document.querySelector('[data-e2e="comment-input"],.comment-input,.public-DraftEditor-content')))
                 return 'open'
-            // On Douyin search/modal view, the right panel defaults to "TA的作品"; click the "评论" tab first.
+            const fireClick = el => {
+                for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'])
+                    el.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window}))
+            }
+            // On Douyin search/modal view, the right panel defaults to "TA的作品"; click the top-right "评论" tab.
             const tabs = [...document.querySelectorAll('div,span,button,a,[role="tab"]')]
                 .filter(e => {
-                    if (!visible(e)) return false
+                    if (!inView(e)) return false
                     const txt = (e.innerText || '').trim()
-                    if (!/^评论(\s*\d+)?$/.test(txt)) return false
+                    if (!/^评论(\s*[\d.万千kKwW]+)?$/.test(txt)) return false
                     const r = e.getBoundingClientRect()
                     return r.left >= window.innerWidth * 0.50 && r.top <= window.innerHeight * 0.25 && r.height <= 60
                 })
                 .sort((a, b) => a.getBoundingClientRect().height - b.getBoundingClientRect().height)
             if (tabs.length) {
-                tabs[0].click()
+                fireClick(tabs[0])
                 return 'clicked'
             }
             const icon = document.querySelector('[data-e2e="feed-comment-icon"],[aria-label="评论"]')
-            if (visible(icon)) {
-                icon.click()
+            if (inView(icon)) {
+                fireClick(icon)
                 return 'clicked'
             }
             return 'missing'
         """)
-        if status == "clicked" or (status == "missing" and self._click(["评论"])):
+        if status == "clicked":
             time.sleep(1.0)
+        elif status == "missing":
+            if self._click(["评论"]):
+                time.sleep(1.0)
 
     def _read_note(self, nid, title, link, source):
         self._expand_comments()
