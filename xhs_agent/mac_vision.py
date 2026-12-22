@@ -80,6 +80,7 @@ class MacVisionProvider(VisionProvider):
         self.planner = fallback_planner
         self.is_seen_fn = is_seen_fn
         self._tab_id = None
+        self._work_left_ratio = 0.0
 
     def _run(self, *args, stdin=None):
         if sys.platform != "darwin":
@@ -104,7 +105,14 @@ class MacVisionProvider(VisionProvider):
     def _guard(self, keep=False):
         path = self.capture_screen()
         blocks = self.run_ocr(path)
-        hit = detect_risk_popup(blocks, self.risk)
+        check_blocks = blocks
+        if blocks and self._work_left_ratio > 0:
+            max_x = max(b.x + b.w for b in blocks)
+            cutoff = max_x * max(0.0, self._work_left_ratio - 0.02)
+            right_blocks = [b for b in blocks if (b.x + b.w) >= cutoff]
+            if right_blocks:
+                check_blocks = right_blocks
+        hit = detect_risk_popup(check_blocks, self.risk)
         if hit or not blocks:
             raise RiskPauseError(hit or "无法确认屏幕状态", hit or "", path)
         if not keep:
@@ -145,38 +153,86 @@ class MacVisionProvider(VisionProvider):
             self._apple(f'tell application "Google Chrome" to set URL of tab id {self._tab_id} of front window to '
                         + json.dumps(url, ensure_ascii=False))
         else:
-            # Never overwrite the local dashboard (127.0.0.1 / localhost) or unrelated tabs:
-            # reuse an existing platform tab (even in another window for side-by-side viewing) or open a new tab.
-            self._apple(
+            # Keep the local dashboard (127.0.0.1 / localhost) visible on the left half of the screen
+            # and run Xiaohongshu / Douyin in a separate Chrome window on the right half.
+            tiled = self._apple(
+                'tell application "Finder" to set screenBounds to bounds of window of desktop\n'
+                'set screenW to item 3 of screenBounds\n'
+                'set screenH to item 4 of screenBounds\n'
+                'set splitX to round (screenW * 0.42)\n'
                 'tell application "Google Chrome"\n'
                 '  activate\n'
                 '  if (count of windows) = 0 then make new window\n'
                 f'  set targetBase to {json.dumps(base_url, ensure_ascii=False)}\n'
                 f'  set targetUrl to {json.dumps(url, ensure_ascii=False)}\n'
-                '  set foundTab to false\n'
+                '  set consoleWinId to -1\n'
                 '  repeat with w in windows\n'
-                '    set tabIdx to 0\n'
                 '    repeat with t in tabs of w\n'
-                '      set tabIdx to tabIdx + 1\n'
-                '      if (URL of t as text) starts with targetBase then\n'
-                '        set index of w to 1\n'
-                '        set active tab index of w to tabIdx\n'
-                '        set URL of t to targetUrl\n'
-                '        set foundTab to true\n'
+                '      set u to (URL of t as text)\n'
+                '      if u starts with "http://127.0.0.1:" or u starts with "http://localhost:" then\n'
+                '        set consoleWinId to id of w\n'
                 '        exit repeat\n'
                 '      end if\n'
                 '    end repeat\n'
-                '    if foundTab then exit repeat\n'
+                '    if consoleWinId is not -1 then exit repeat\n'
                 '  end repeat\n'
-                '  if not foundTab then\n'
-                '    tell front window\n'
-                '      set t to make new tab at end of tabs\n'
-                '      set active tab index to count of tabs\n'
-                '      set URL of t to targetUrl\n'
-                '    end tell\n'
+                '  set workWinId to -1\n'
+                '  repeat with w in windows\n'
+                '    if (id of w) is not consoleWinId then\n'
+                '      set tabIdx to 0\n'
+                '      repeat with t in tabs of w\n'
+                '        set tabIdx to tabIdx + 1\n'
+                '        if (URL of t as text) starts with targetBase then\n'
+                '          set workWinId to id of w\n'
+                '          set active tab index of w to tabIdx\n'
+                '          set URL of t to targetUrl\n'
+                '          exit repeat\n'
+                '        end if\n'
+                '      end repeat\n'
+                '    end if\n'
+                '    if workWinId is not -1 then exit repeat\n'
+                '  end repeat\n'
+                '  if workWinId is -1 then\n'
+                '    if consoleWinId is not -1 then\n'
+                '      set wNew to make new window\n'
+                '      set URL of active tab of wNew to targetUrl\n'
+                '      set workWinId to id of wNew\n'
+                '    else\n'
+                '      set foundTab to false\n'
+                '      repeat with w in windows\n'
+                '        set tabIdx to 0\n'
+                '        repeat with t in tabs of w\n'
+                '          set tabIdx to tabIdx + 1\n'
+                '          if (URL of t as text) starts with targetBase then\n'
+                '            set workWinId to id of w\n'
+                '            set active tab index of w to tabIdx\n'
+                '            set URL of t to targetUrl\n'
+                '            set foundTab to true\n'
+                '            exit repeat\n'
+                '          end if\n'
+                '        end repeat\n'
+                '        if foundTab then exit repeat\n'
+                '      end repeat\n'
+                '      if not foundTab then\n'
+                '        tell front window\n'
+                '          set t to make new tab at end of tabs\n'
+                '          set active tab index to count of tabs\n'
+                '          set URL of t to targetUrl\n'
+                '        end tell\n'
+                '      end if\n'
+                '    end if\n'
                 '  end if\n'
+                '  if consoleWinId is not -1 and workWinId is not -1 then\n'
+                '    set bounds of (first window whose id is consoleWinId) to {0, 25, splitX, screenH}\n'
+                '    set bounds of (first window whose id is workWinId) to {splitX, 25, screenW, screenH}\n'
+                '    set index of (first window whose id is workWinId) to 1\n'
+                '    return "tiled"\n'
+                '  end if\n'
+                '  if workWinId is not -1 then set index of (first window whose id is workWinId) to 1\n'
+                '  return "single"\n'
                 'end tell'
             )
+            self._work_left_ratio = 0.42 if tiled == "tiled" else 0.0
         time.sleep(random.uniform(*self.cfg["note_dwell_range_sec"]))
         self._check_focus()
         self._guard()
