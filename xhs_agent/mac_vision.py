@@ -617,27 +617,46 @@ class MacVisionProvider(VisionProvider):
             raise RuntimeError("无法确认发送按钮")
         cleared = False
         for _ in range(3):
-            time.sleep(0.8)
+            time.sleep(1.0)
             remaining = self._js(editor + """
                 if (!field) return ''
                 return (field.value ?? field.innerText).trim()
             """)
-            if remaining == "":
+            if remaining == "" or remaining.startswith("说点什么"):
                 cleared = True
                 break
         if not cleared:
             raise RuntimeError("点击发送后输入框未清空，无法确认已成功提交")
         self._guard()
 
+    def _focus_xhs_window(self):
+        try:
+            self._apple(
+                'tell application "Google Chrome"\n'
+                '  repeat with w in windows\n'
+                '    if (URL of active tab of w as text) starts with "https://www.xiaohongshu.com/" then\n'
+                '      set index of w to 1\n'
+                '      exit repeat\n'
+                '    end if\n'
+                '  end repeat\n'
+                'end tell'
+            )
+        except Exception:
+            pass
+
     def post_comment(self, lead, message):
         print(f"[自动评论] 正在打开笔记 {lead.note_id[:8]} 准备留言：{message[:24]}", flush=True)
         try:
             url = self._url()
+            if url.startswith(("http://127.0.0.1:", "http://localhost:")):
+                self._focus_xhs_window()
+                url = self._url()
         except subprocess.CalledProcessError:
             url = ""
         opened = False
+        norm_path = urlsplit(url).path.rstrip("/") or "/"
         if url.startswith("https://www.xiaohongshu.com/") and (
-                urlsplit(url).path in ("/", "/explore", "/search_result") or self._note_id(url) == lead.note_id):
+                norm_path in ("/", "/explore", "/search_result") or self._note_id(url) == lead.note_id):
             self._check_focus()
             with self._note_modal(lead.note_id) as opened:
                 if opened:
