@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import time
 from functools import partial
 from pathlib import Path
@@ -67,6 +68,11 @@ class LeadAgentRunner:
             status, reason = "completed", ""
             scanned = found = total_prefiltered = 0
             notes, samples = {}, {}
+            def sync_progress():
+                store.update_run_progress(
+                    rid, scanned, total_prefiltered, found, budget.tokens_used, budget.fallback_calls
+                )
+
             try:
                 if self.mode == "mock":
                     vision = MockVisionProvider(inject_risk=self.inject_risk)
@@ -114,6 +120,7 @@ class LeadAgentRunner:
                                 deferred.append(lead)
                     if budget.tripped:
                         status, reason = "budget_stopped", budget.trip_reason
+                    sync_progress()
 
                 from itertools import islice
                 for note in islice(vision.discover_notes(), cfg["discovery"]["max_notes_per_run"]):
@@ -135,6 +142,7 @@ class LeadAgentRunner:
                     else:
                         print(f"[初筛跳过] 未命中业务词：{note.title[:24]}", flush=True)
                         store.mark_note_seen(note)
+                    sync_progress()
                 process_batch()
                 if not budget.tripped:
                     for lead in deferred:
@@ -153,6 +161,8 @@ class LeadAgentRunner:
                 status, reason = "budget_stopped", str(exc)
             except RiskPauseError as exc:
                 status, reason = "paused_risk", exc.reason
+            except KeyboardInterrupt:
+                status, reason = "stopped", "用户手动停止"
             except Exception as exc:
                 status, reason = "failed", str(exc)
                 raise
@@ -170,6 +180,8 @@ class LeadAgentRunner:
 
 
 def main():
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     parser = argparse.ArgumentParser()
     parser.add_argument("--config")
     parser.add_argument("--mode", choices=["mock", "mac"], default="mock")

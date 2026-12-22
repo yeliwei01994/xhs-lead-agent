@@ -98,6 +98,13 @@ class LeadStore:
         self._write("INSERT INTO runs VALUES(?,?,?,'','running',0,0,0,0,0,'')", rid, mode, now())
         return rid
 
+    def update_run_progress(self, run_id, notes_scanned=0, notes_prefiltered=0,
+                            leads_found=0, tokens_used=0, fallback_calls=0):
+        self._write("""UPDATE runs SET notes_scanned=?,notes_prefiltered=?,
+            leads_found=?,tokens_used=?,fallback_calls=? WHERE run_id=?""",
+            notes_scanned, notes_prefiltered, leads_found, tokens_used,
+            fallback_calls, run_id)
+
     def finish_run(self, run_id, status, notes_scanned=0, notes_prefiltered=0,
                    leads_found=0, tokens_used=0, fallback_calls=0, stop_reason=""):
         self._write("""UPDATE runs SET finished_at=?,status=?,notes_scanned=?,notes_prefiltered=?,
