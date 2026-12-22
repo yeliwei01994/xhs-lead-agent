@@ -47,7 +47,9 @@ class OutreachExecutor:
                     self.store.record_action(record)
                     continue
                 if self.attempted:
-                    self.sleep(random.uniform(cfg["min_interval_seconds"], cfg["max_interval_seconds"]))
+                    wait_sec = random.uniform(cfg["min_interval_seconds"], cfg["max_interval_seconds"])
+                    print(f"[等待] 防风控随机间隔 {wait_sec:.0f} 秒后继续下一条触达（{channel}）...", flush=True)
+                    self.sleep(wait_sec)
                 # Reserve atomically before interacting with the browser.
                 with self.store.db:
                     self.store.db.execute("BEGIN IMMEDIATE")

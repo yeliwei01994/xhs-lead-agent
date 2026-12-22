@@ -382,6 +382,10 @@ class MacVisionProvider(VisionProvider):
     def _note_modal(self, nid):
         """Open a Xiaohongshu note card as an in-page modal and close it without creating new tabs."""
         clicked = self._js("const nid = " + json.dumps(nid) + ";" + r"""
+            if (location.origin !== 'https://www.xiaohongshu.com') return false
+            if (location.pathname === '/explore/' + nid || location.pathname === '/search_result/' + nid)
+                return !!document.querySelector('.close-circle, .close-box, .close-mask-dark, [class*="close-circle"], [aria-label="关闭"]')?.getClientRects().length
+            if (!['/explore', '/search_result', '/'].includes(location.pathname)) return false
             const links = [...document.querySelectorAll('a[href]')].filter(a =>
                 a.origin === location.origin &&
                 (a.pathname === '/explore/' + nid || a.pathname === '/search_result/' + nid))
@@ -456,8 +460,13 @@ class MacVisionProvider(VisionProvider):
             el = el || document.scrollingElement
             const r = el === document.scrollingElement ? {left:0,top:0} : el.getBoundingClientRect()
             const x = r.left + el.clientWidth/2, y = r.top + el.clientHeight/2
-            const bottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2
-            el.scrollBy(0, el.clientHeight * .7)
+            const topBefore = el.scrollTop, windowBefore = window.scrollY
+            el.scrollBy(0, Math.max(400, el.clientHeight * 0.75))
+            if (el.scrollTop === topBefore)
+                window.scrollBy(0, Math.max(400, window.innerHeight * 0.75))
+            const bottom = el.scrollTop === topBefore && window.scrollY === windowBefore
+                && el.scrollTop + el.clientHeight >= el.scrollHeight - 2
+                && window.scrollY + window.innerHeight >= document.scrollingElement.scrollHeight - 2
             return {bottom, x: Math.round(screenX + x), y: Math.round(screenY + outerHeight - innerHeight + y)}
         """)
         if state["bottom"]:
@@ -622,9 +631,22 @@ class MacVisionProvider(VisionProvider):
 
     def post_comment(self, lead, message):
         print(f"[自动评论] 正在打开笔记 {lead.note_id[:8]} 准备留言：{message[:24]}", flush=True)
-        with self._temporary_tab(lead.note_url):
-            self._verify_note(lead)
-            self._compose(lead, message)
+        try:
+            url = self._url()
+        except subprocess.CalledProcessError:
+            url = ""
+        opened = False
+        if url.startswith("https://www.xiaohongshu.com/") and (
+                urlsplit(url).path in ("/", "/explore", "/search_result") or self._note_id(url) == lead.note_id):
+            self._check_focus()
+            with self._note_modal(lead.note_id) as opened:
+                if opened:
+                    self._verify_note(lead)
+                    self._compose(lead, message)
+        if not opened:
+            with self._temporary_tab(lead.note_url):
+                self._verify_note(lead)
+                self._compose(lead, message)
         print(f"[发送成功] 评论已发出：{message[:24]}", flush=True)
 
     def send_dm(self, lead, user, message):

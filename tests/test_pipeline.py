@@ -104,7 +104,11 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual([r.status for r in executor.execute(a)], ["dry_run"]*2)
             self.assertFalse(self.vision.comments or self.vision.dms)
             self.cfg["outreach"].update(enabled=True, dry_run=False, max_comments_per_day=1, max_dms_per_day=1)
-            self.assertEqual([r.status for r in executor.execute(a)], ["sent"]*2)
+            with patch("builtins.print") as log:
+                self.assertEqual([r.status for r in executor.execute(a)], ["sent"]*2)
+            wait_sec = sleep.call_args.args[0]
+            channel = self.cfg["outreach"]["channels"][1]
+            log.assert_any_call(f"[等待] 防风控随机间隔 {wait_sec:.0f} 秒后继续下一条触达（{channel}）...", flush=True)
             self.assertEqual([r.detail for r in executor.execute(a)], ["duplicate"]*2)
             self.assertEqual([r.detail for r in executor.execute(b)], ["daily_limit"]*2)
             self.assertEqual(len(self.vision.comments), 1)
@@ -220,24 +224,41 @@ class PipelineTests(unittest.TestCase):
         mac = self.mac_stub()
         lead = Mock(note_id="a"*24, note_url="https://www.xiaohongshu.com/explore/" + "a"*24)
         mac._url = Mock(return_value=lead.note_url)
-        mac._js.side_effect = [True, True, "", True, "草稿", "clicked", ""]
+        mac._js.side_effect = [False, True, True, "", True, "草稿", "clicked", ""]
         mac.post_comment(lead, "草稿")
         mac._open.assert_called_once_with(lead.note_url)
         mac._run.assert_called_once_with("pbcopy", stdin="草稿")
         self.assertIn("make new tab", mac._apple.call_args_list[0].args[0])
         self.assertIn("close (tab id 123", mac._apple.call_args.args[0])
-        mac._js.side_effect = [True, True, "错误草稿"]
+        mac._js.side_effect = [False, True, True, "错误草稿"]
         with self.assertRaisesRegex(RuntimeError, "不一致"):
             mac.post_comment(lead, "草稿")
         self.assertIn("close (tab id 123", mac._apple.call_args.args[0])
         # Send click ignored (editor still retains draft or modified non-empty text) must raise.
-        mac._js.side_effect = [True, True, "草稿", "clicked", "草稿", "草稿", "草稿"]
+        mac._js.side_effect = [False, True, True, "草稿", "clicked", "草稿", "草稿", "草稿"]
         with self.assertRaisesRegex(RuntimeError, "未清空"):
             mac.post_comment(lead, "草稿")
-        mac._js.side_effect = [True, True, "草稿", "clicked", "草稿(未发出)", "草稿(未发出)", "草稿(未发出)"]
+        mac._js.side_effect = [False, True, True, "草稿", "clicked", "草稿(未发出)", "草稿(未发出)", "草稿(未发出)"]
         with self.assertRaisesRegex(RuntimeError, "未清空"):
             mac.post_comment(lead, "草稿")
         self.assertIn("close (tab id 123", mac._apple.call_args.args[0])
+
+    @patch("xhs_agent.mac_vision.time.sleep")
+    def test_comment_in_page_modal(self, sleep):
+        lead = Mock(note_id="a"*24, note_url="https://www.xiaohongshu.com/explore/" + "a"*24)
+        feed = "https://www.xiaohongshu.com/search_result?keyword=test"
+        for start in (feed, lead.note_url):
+            with self.subTest(start=start):
+                mac = self.mac_stub()
+                mac._url = Mock(side_effect=[start, lead.note_url, lead.note_url, feed])
+                mac._compose = Mock()
+                mac._js.side_effect = [True, True]
+                mac.post_comment(lead, "草稿")
+                mac._compose.assert_called_once_with(lead, "草稿")
+                self.assertIn("target.click()", mac._js.call_args_list[0].args[0])
+                self.assertIn("btn.click()", mac._js.call_args.args[0])
+                mac._apple.assert_not_called()
+                mac._open.assert_not_called()
 
     def test_dm_no_entry(self):
         mac = self.mac_stub()
@@ -261,6 +282,18 @@ class PipelineTests(unittest.TestCase):
         mac._js.return_value = dict(bottom=False, x=-50, y=300)
         mac._swift.side_effect = subprocess.CalledProcessError(2, "mac_input")
         self.assertTrue(mac._scroll_feed())
+
+    @patch("xhs_agent.mac_vision.time.sleep")
+    def test_scroll_feed_window_fallback(self, sleep):
+        mac = self.mac_stub()
+        mac._js.side_effect = [dict(bottom=False, x=50, y=300), dict(bottom=True)]
+        self.assertTrue(mac._scroll_feed())
+        script = mac._js.call_args.args[0]
+        self.assertIn("if (el.scrollTop === topBefore)\n                window.scrollBy(", script)
+        self.assertIn("window.scrollY === windowBefore", script)
+        self.assertIn("document.scrollingElement.scrollHeight", script)
+        self.assertFalse(mac._scroll_feed())
+        mac._swift.assert_called_once()
 
     def test_contact_during_discovery(self):
         self.cfg["deepseek"]["batch_size"] = 1
