@@ -441,7 +441,7 @@ def create_server(db_path: Path, screenshot_dir: Path, host="127.0.0.1", port=87
 
 
 def main():
-    parser = argparse.ArgumentParser(description="小红书获客总控台")
+    parser = argparse.ArgumentParser(description="gbf妙妙小助手")
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--db")
     parser.add_argument("--host")
@@ -457,7 +457,7 @@ def main():
     with server:
         bind_host, bind_port = server.server_address
         local_url = f"http://127.0.0.1:{bind_port}" if bind_host == "0.0.0.0" else f"http://{bind_host}:{bind_port}"
-        print(f"小红书 & 抖音获客总控台已启动（本机）：{local_url}", flush=True)
+        print(f"gbf妙妙小助手已启动（本机）：{local_url}", flush=True)
         if bind_host == "0.0.0.0":
             for ip in detect_lan_ips():
                 print(f"同一局域网 Windows 访问地址：http://{ip}:{bind_port}", flush=True)
