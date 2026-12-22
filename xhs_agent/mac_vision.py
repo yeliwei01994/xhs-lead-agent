@@ -345,11 +345,11 @@ class MacVisionProvider(VisionProvider):
                     stale = 0 if new_on_page else stale + 1
                     for nid, (link, title) in fresh.items():
                         seen.add(nid)
-                        print(f"[进帖] 打开笔记 {nid[:8]}：{title[:24]}", flush=True)
-                        with self._temporary_tab(link):
-                            if self._note_id(self._url()) != nid:
+                        print(f"[进帖] 页内打开笔记 {nid[:8]}：{title[:24]}", flush=True)
+                        with self._note_modal(nid) as opened:
+                            if not opened:
                                 continue
-                            note = self._read_note(nid, title, link, f"{mode}:{term}")
+                            note = self._read_note(nid, title, self._url(), f"{mode}:{term}")
                         print(f"[抓取] 已读取笔记 {nid[:8]}（正文 {len(getattr(note, 'body', ''))} 字，评论 {len(getattr(note, 'comments', ()))} 条）", flush=True)
                         yield note
                         if len(seen) >= self.cfg["max_notes_per_run"]:
@@ -377,6 +377,46 @@ class MacVisionProvider(VisionProvider):
                 raise RuntimeError("请在 Mac 顶部菜单栏开启「显示 -> 开发者 -> 允许 Apple Events 中的 JavaScript」") from exc
             raise
         return json.loads(raw)
+
+    @contextmanager
+    def _note_modal(self, nid):
+        """Open a Xiaohongshu note card as an in-page modal and close it without creating new tabs."""
+        clicked = self._js("const nid = " + json.dumps(nid) + ";" + r"""
+            const links = [...document.querySelectorAll('a[href]')].filter(a =>
+                a.origin === location.origin &&
+                (a.pathname === '/explore/' + nid || a.pathname === '/search_result/' + nid))
+            if (!links.length) return false
+            const target = links.find(a => a.classList.contains('cover') && a.getClientRects().length)
+                || links.find(a => a.getClientRects().length) || links[0]
+            target.scrollIntoView({block: 'center', behavior: 'instant'})
+            target.click()
+            return true
+        """)
+        if not clicked:
+            yield False
+            return
+        time.sleep(random.uniform(*self.cfg["note_dwell_range_sec"]))
+        self._check_focus()
+        self._guard()
+        opened = self._note_id(self._url()) == nid
+        try:
+            yield opened
+        finally:
+            closed = False
+            try:
+                closed = bool(self._js(r"""
+                    const btn = document.querySelector('.close-circle, .close-box, .close-mask-dark, [class*="close-circle"], [aria-label="关闭"]')
+                    if (btn && btn.getClientRects().length) { btn.click(); return true }
+                    return false
+                """))
+            except Exception:
+                closed = False
+            if not closed:
+                self._apple('tell application "System Events" to key code 53')
+            time.sleep(0.6)
+            if self._note_id(self._url()) == nid:
+                self._apple('tell application "System Events" to key code 53')
+                time.sleep(0.5)
 
     @contextmanager
     def _temporary_tab(self, url):

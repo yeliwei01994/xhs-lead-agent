@@ -183,19 +183,28 @@ class PipelineTests(unittest.TestCase):
         mac.cfg.update(modes=["discover"], discover_channels=["推荐"], scroll_delay_range_sec=[0, 0])
         return mac
 
-    def test_feed_multiple_screens(self):
+    @patch("xhs_agent.mac_vision.time.sleep")
+    def test_feed_multiple_screens(self, sleep):
         mac = self.mac_stub()
         base = "https://www.xiaohongshu.com/"
         first = base + "explore/" + "a"*24 + "?xsec_token=abc"
         second = base + "search_result/" + "b"*24
-        mac._url = Mock(side_effect=[first, second])
+        feed_url = base + "explore"
+        mac._url = Mock(side_effect=[first, first, feed_url, second, second, feed_url])
         mac._read_note = Mock(side_effect=lambda nid, title, link, source: link)
         mac._js.side_effect = [
             [[base + "user/profile/" + "c"*24, "头像"], [first, "标题"]],
-            dict(bottom=False, x=400, y=300), [[first, "重复"], [second, "次屏"]], dict(bottom=True)]
+            True, True,
+            dict(bottom=False, x=400, y=300),
+            [[first, "重复"], [second, "次屏"]],
+            True, True,
+            dict(bottom=True),
+        ]
         self.assertEqual(list(mac.discover_notes()), [first, second])
         mac._swift.assert_called_once_with("mac_input", "scroll", -4, 400, 300)
-        self.assertEqual(mac._open.call_count, 3)
+        # Only opens the feed page once; individual notes open & close in-page without new tabs.
+        self.assertEqual(mac._open.call_count, 1)
+        self.assertFalse(any("make new tab" in str(c) for c in mac._apple.call_args_list))
 
     def test_comment_scroll(self):
         mac = self.mac_stub()
