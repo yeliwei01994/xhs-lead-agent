@@ -73,30 +73,37 @@ class DouyinTests(unittest.TestCase):
         v._click = Mock(return_value=False)
         return v
 
-    def test_discovery(self):
+    @patch("xhs_agent.douyin_vision.time.sleep")
+    def test_discovery(self, sleep):
         v = self.prepare()
         v.is_seen_fn = Mock(side_effect=lambda nid: nid == "dy_1")
+        v._url = Mock(side_effect=[self.lead.note_url, self.lead.note_url, self.lead.note_url, self.lead.note_url, BASE + "search/test"])
         v._js = Mock(side_effect=[[[BASE+"video/1", "旧"]], True,
-                                  [[self.lead.note_url, "新"]], True,
+                                  [[self.lead.note_url, "新"]], True, True,
                                   {"comments": [["a", "甲", "一"]]}, True,
-                                  {"body": "描述", "comments": [["b", "乙", "二"]]}])
+                                  {"body": "描述", "comments": [["b", "乙", "二"]]}, True])
         with patch.object(Path, "unlink"):
             note, = v.discover_notes()
         self.assertEqual(note.source_section, "douyin:search_hot:测试")
         self.assertEqual([c.content for c in note.comments], ["一", "二"])
-        self.assertEqual(v._open.call_count, 2)
-        v._open.assert_called_with(self.lead.note_url)
+        # Only opens the search feed once; video opens & closes in-page modal without new tabs.
+        self.assertEqual(v._open.call_count, 1)
         self.assertIsNone(v._tab_id)
 
-    def test_comment(self):
+    @patch("xhs_agent.douyin_vision.time.sleep")
+    def test_comment(self, sleep):
         v = self.prepare()
+        # In-page comment when already on target video URL (no new tab).
         v._js = Mock(side_effect=[False, True, True, "草稿", "clicked", ""])
         v.post_comment(self.lead, "草稿")
         v._run.assert_called_once_with("pbcopy", stdin="草稿")
-        self.assertIn("close (tab id 42", v._apple.call_args.args[0])
+        self.assertFalse(any("make new tab" in str(c) for c in v._apple.call_args_list))
+        # Fallback to temporary tab when current page is not Douyin.
+        v._url.side_effect = ["https://example.com/", self.lead.note_url, self.lead.note_url, self.lead.note_url, self.lead.note_url]
         v._js = Mock(side_effect=[False, True, True, "错误"])
         with self.assertRaisesRegex(RuntimeError, "不一致"):
             v.post_comment(self.lead, "草稿")
+        self.assertIn("close (tab id 42", v._apple.call_args.args[0])
         self.assertEqual(v._js.call_count, 4)
 
     def test_no_dm(self):

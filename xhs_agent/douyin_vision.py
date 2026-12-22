@@ -92,13 +92,83 @@ class DouyinVisionProvider(MacVisionProvider):
             while (el && !(el.scrollHeight > el.clientHeight && /auto|scroll/.test(getComputedStyle(el).overflowY)))
                 el = el.parentElement
         """ + ("el ||= document.scrollingElement;" if feed else "") + """
-            if (!el || el.scrollTop + el.clientHeight >= el.scrollHeight - 2) return false
-            el.scrollBy(0, el.clientHeight * .75)
-            return true
+            if (el) {
+                const before = el.scrollTop
+                const atBottom = before + el.clientHeight >= el.scrollHeight - 2
+                if (!atBottom) {
+                    el.scrollBy(0, Math.max(400, el.clientHeight * .75))
+                    if (el.scrollTop > before + 2) return true
+                }
+            }
+        """ + ("""
+            const winBefore = window.scrollY
+            const winBottom = winBefore + window.innerHeight >= document.documentElement.scrollHeight - 2
+            if (!winBottom) {
+                window.scrollBy(0, Math.max(400, window.innerHeight * .75))
+                if (window.scrollY > winBefore + 2) return true
+            }
+        """ if feed else "") + """
+            return false
         """)
         if moved:
             time.sleep(random.uniform(*self.cfg["scroll_delay_range_sec"]))
         return moved
+
+    def _focus_douyin_window(self):
+        try:
+            self._apple(
+                'tell application "Google Chrome"\n'
+                '  repeat with w in windows\n'
+                '    if (URL of active tab of w as text) starts with "https://www.douyin.com/" then\n'
+                '      set index of w to 1\n'
+                '      exit repeat\n'
+                '    end if\n'
+                '  end repeat\n'
+                'end tell'
+            )
+        except Exception:
+            pass
+
+    @contextmanager
+    def _video_modal(self, nid):
+        """Try opening a Douyin video card in-page without spawning a new tab."""
+        raw_id = nid.removeprefix("dy_")
+        clicked = self._js("const rawId = " + json.dumps(raw_id) + ";" + r"""
+            const links = [...document.querySelectorAll('a[href]')].filter(a =>
+                a.origin === location.origin &&
+                (a.pathname.includes('/video/' + rawId) || a.pathname.includes('/note/' + rawId)
+                 || a.search.includes('modal_id=' + rawId)))
+            if (!links.length) return false
+            const target = links.find(a => a.getClientRects().length) || links[0]
+            target.scrollIntoView({block: 'center', behavior: 'instant'})
+            target.click()
+            return true
+        """)
+        if not clicked:
+            yield False
+            return
+        time.sleep(random.uniform(*self.cfg["note_dwell_range_sec"]))
+        self._check_focus()
+        self._guard()
+        opened = self._note_id(self._url()) == nid
+        try:
+            yield opened
+        finally:
+            closed = False
+            try:
+                closed = bool(self._js(r"""
+                    const btn = document.querySelector('[data-e2e="video-close"], .close-btn, [aria-label="关闭"]')
+                    if (btn && btn.getClientRects().length) { btn.click(); return true }
+                    return false
+                """))
+            except Exception:
+                closed = False
+            if not closed:
+                self._apple('tell application "System Events" to key code 53')
+            time.sleep(0.6)
+            if self._note_id(self._url()) == nid:
+                self._apple('tell application "System Events" to key code 53')
+                time.sleep(0.5)
 
     def _scroll_feed(self):
         return self._scroll(CARDS, feed=True)
@@ -136,10 +206,15 @@ class DouyinVisionProvider(MacVisionProvider):
                         if self.is_seen_fn and self.is_seen_fn(nid):
                             continue
                         print(f"[进帖] {nid} {title[:24]}", flush=True)
-                        with self._temporary_tab(link):
-                            if self._note_id(self._url()) != nid:
-                                continue
-                            note = self._read_note(nid, title, link, f"douyin:{mode}:{term}")
+                        note = None
+                        with self._video_modal(nid) as opened:
+                            if opened:
+                                note = self._read_note(nid, title, self._url(), f"douyin:{mode}:{term}")
+                        if note is None:
+                            with self._temporary_tab(link):
+                                if self._note_id(self._url()) != nid:
+                                    continue
+                                note = self._read_note(nid, title, link, f"douyin:{mode}:{term}")
                         print(f"[抓取] {nid} 评论 {len(note.comments)} 条", flush=True)
                         yield note
                         count += 1
@@ -279,30 +354,61 @@ class DouyinVisionProvider(MacVisionProvider):
             if self._js(read) != message.strip():
                 raise RuntimeError("发送前草稿校验不一致，已中止发送")
             self._apple('tell application "System Events" to key code 36')
+        last_remaining = ""
+        snippet = message.strip()[:12]
         for _ in range(5):
             time.sleep(0.8)
             self._check_focus()
             self._guard()
-            remaining = self._js(editor + "return field ? (field.value ?? field.innerText).trim() : null")
-            if remaining == "" or remaining is None:
+            remaining = self._js(editor + "const snippet = " + json.dumps(snippet, ensure_ascii=False) + ";" + r"""
+                if (!field) return ''
+                const raw = (field.value ?? field.innerText ?? '').replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim()
+                if (!raw) return ''
+                if (/^(善语结善缘|留下你的精彩评论|说点什么|发一条友善)/.test(raw)) return ''
+                if (snippet && [...document.querySelectorAll('[data-e2e="comment-item"],.comment-item')]
+                    .some(c => (c.innerText || '').includes(snippet))) return ''
+                return raw
+            """)
+            last_remaining = "" if remaining is None else str(remaining)
+            if last_remaining == "" or last_remaining.startswith(("善语结善缘", "留下你的精彩评论", "说点什么")):
                 print(f"[发送成功] 抖音{'私信 ' + user if user else '评论'}：{message[:24]}", flush=True)
                 return
-        raise RuntimeError("发送后输入框未清空，无法确认已成功提交")
+        raise RuntimeError(f"发送后输入框未清空（残留：{last_remaining[:20]}），无法确认已成功提交")
+
+    def _comment_in_current_view(self, lead, message):
+        self._verify_note(lead)
+        self._expand_comments()
+        if not self._js(r"""
+            const box = document.querySelector('[data-e2e="comment-input"],.comment-input,[class*="comment-input"],.public-DraftEditor-content')
+            if (box) { box.click(); box.focus?.(); return true }
+            return false
+        """):
+            self._click(["善语结善缘", "留下你的精彩评论", "说点什么"])
+        time.sleep(0.8)
+        self._verify_note(lead)
+        self._compose(lead, message)
 
     def post_comment(self, lead, message):
         print(f"[自动评论] 抖音正在打开视频 {lead.note_id} 准备留言：{message[:20]}", flush=True)
-        with self._temporary_tab(lead.note_url):
-            self._verify_note(lead)
-            self._expand_comments()
-            if not self._js(r"""
-                const box = document.querySelector('[data-e2e="comment-input"],.comment-input,[class*="comment-input"],.public-DraftEditor-content')
-                if (box) { box.click(); box.focus?.(); return true }
-                return false
-            """):
-                self._click(["善语结善缘", "留下你的精彩评论", "说点什么"])
-            time.sleep(0.8)
-            self._verify_note(lead)
-            self._compose(lead, message)
+        try:
+            url = self._url()
+            if url.startswith(("http://127.0.0.1:", "http://localhost:")):
+                self._focus_douyin_window()
+                url = self._url()
+        except Exception:
+            url = ""
+        opened = False
+        if url.startswith(BASE):
+            if self._note_id(url) == lead.note_id:
+                opened = True
+                self._comment_in_current_view(lead, message)
+            else:
+                with self._video_modal(lead.note_id) as opened:
+                    if opened:
+                        self._comment_in_current_view(lead, message)
+        if not opened:
+            with self._temporary_tab(lead.note_url):
+                self._comment_in_current_view(lead, message)
 
     def _verify_recipient(self, user):
         self._check_focus()
