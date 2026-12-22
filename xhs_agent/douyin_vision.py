@@ -339,20 +339,21 @@ class DouyinVisionProvider(MacVisionProvider):
                 return r.width > 10 && r.height > 10 && r.left >= 0 && r.right <= window.innerWidth + 10
                     && r.top >= 0 && r.bottom <= window.innerHeight + 10
             }
-            const isSearch = e => e.type === 'search' || e.getAttribute('role') === 'searchbox'
-                || !!e.closest('form[role="search"],[data-e2e="searchbar-input"],[class*="search-input"],[class*="searchInput"]')
+            const isExcluded = e => e.type === 'search' || e.getAttribute('role') === 'searchbox'
+                || !!e.closest('form[role="search"],[data-e2e="searchbar-input"],[class*="search-input"],[class*="searchInput"],[class*="danmu"],[class*="barrage"],[class*="bullet"],xg-controls')
+                || /弹幕/.test(e.placeholder || e.getAttribute('aria-label') || '')
                 || e.getBoundingClientRect().top < 90
             const editSel = 'textarea,input[type="text"],input:not([type]),[contenteditable]:not([contenteditable="false"]),[role="textbox"]'
             const fields = [...document.querySelectorAll(editSel)]
-                .filter(e => visible(e) && !e.disabled && !e.readOnly && !isSearch(e))
+                .filter(e => visible(e) && !e.disabled && !e.readOnly && !isExcluded(e))
             const active = document.activeElement
             const activeEditor = active && (active.matches?.(editSel)
                 ? active : active.closest?.('[contenteditable]:not([contenteditable="false"]),[role="textbox"]'))
             const candidates = fields.filter(e => e.matches?.(scope) || e.closest(scope))
+                .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left || b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
+            const rightFields = fields.filter(e => e.getBoundingClientRect().left >= window.innerWidth * 0.65)
                 .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
-            const rightFields = fields.filter(e => e.getBoundingClientRect().left >= window.innerWidth * 0.45)
-                .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
-            const field = (activeEditor && visible(activeEditor) && !isSearch(activeEditor))
+            const field = (activeEditor && visible(activeEditor) && !isExcluded(activeEditor))
                 ? activeEditor
                 : (candidates[0] || rightFields[0] || (fields.length === 1 ? fields[0] : null))
         """
@@ -433,15 +434,17 @@ class DouyinVisionProvider(MacVisionProvider):
                 if (!e) return false
                 const s = getComputedStyle(e)
                 if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false
+                if (e.closest('[class*="danmu"],[class*="barrage"],[class*="bullet"],xg-controls')) return false
+                if (/弹幕/.test(e.placeholder || e.getAttribute('aria-label') || e.innerText || '')) return false
                 const r = e.getBoundingClientRect()
-                return r.width > 10 && r.height > 10 && r.left >= window.innerWidth * 0.45 && r.top >= window.innerHeight * 0.55
+                return r.width > 10 && r.height > 10 && r.left >= window.innerWidth * 0.65 && r.top >= window.innerHeight * 0.55
             }
             const fireClick = el => {
                 for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'])
                     el.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window}))
                 el.focus?.()
             }
-            const direct = [...document.querySelectorAll('[data-e2e="comment-input"],.comment-input,[class*="comment-input"],.public-DraftEditor-content,[contenteditable]:not([contenteditable="false"]),textarea,input[type="text"]')]
+            const direct = [...document.querySelectorAll('[data-e2e="comment-input"],.comment-input,[class*="comment-input"],.public-DraftEditor-content,[contenteditable]:not([contenteditable="false"]),textarea')]
                 .filter(inView)
                 .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
             if (direct.length) {
