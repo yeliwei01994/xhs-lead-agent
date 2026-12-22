@@ -227,13 +227,33 @@ class DouyinVisionProvider(MacVisionProvider):
     def _expand_comments(self):
         self._check_focus()
         self._guard()
-        if self._js("""
-            if (document.querySelector('[data-e2e="comment-item"],.comment-item')) return false
-            const b = document.querySelector('[data-e2e="feed-comment-icon"],[aria-label="评论"]')
-            b?.click()
-            return !!b
-        """):
-            time.sleep(1)
+        status = self._js(r"""
+            const visible = e => e && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
+            if (visible(document.querySelector('[data-e2e="comment-input"],.comment-input,.public-DraftEditor-content')))
+                return 'open'
+            // On Douyin search/modal view, the right panel defaults to "TA的作品"; click the "评论" tab first.
+            const tabs = [...document.querySelectorAll('div,span,button,a,[role="tab"]')]
+                .filter(e => {
+                    if (!visible(e)) return false
+                    const txt = (e.innerText || '').trim()
+                    if (!/^评论(\s*\d+)?$/.test(txt)) return false
+                    const r = e.getBoundingClientRect()
+                    return r.left >= window.innerWidth * 0.50 && r.top <= window.innerHeight * 0.25 && r.height <= 60
+                })
+                .sort((a, b) => a.getBoundingClientRect().height - b.getBoundingClientRect().height)
+            if (tabs.length) {
+                tabs[0].click()
+                return 'clicked'
+            }
+            const icon = document.querySelector('[data-e2e="feed-comment-icon"],[aria-label="评论"]')
+            if (visible(icon)) {
+                icon.click()
+                return 'clicked'
+            }
+            return 'missing'
+        """)
+        if status == "clicked" or (status == "missing" and self._click(["评论"])):
+            time.sleep(1.0)
 
     def _read_note(self, nid, title, link, source):
         self._expand_comments()
