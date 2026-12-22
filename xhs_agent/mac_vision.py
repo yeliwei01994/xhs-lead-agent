@@ -429,6 +429,12 @@ class MacVisionProvider(VisionProvider):
         tab = int(self._apple('''tell application "Google Chrome"
             activate
             if (count of windows) = 0 then make new window
+            repeat with w in windows
+                if (URL of active tab of w as text) starts with "https://www.xiaohongshu.com/" then
+                    set index of w to 1
+                    exit repeat
+                end if
+            end repeat
             tell front window
                 set t to make new tab at end of tabs
                 set active tab index to count of tabs
