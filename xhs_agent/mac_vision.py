@@ -622,17 +622,25 @@ class MacVisionProvider(VisionProvider):
         if result != "clicked" and not (result == "missing" and self._click(["发送"])):
             raise RuntimeError("无法确认发送按钮")
         cleared = False
+        last_remaining = ""
+        snippet = message.strip()[:12]
         for _ in range(3):
             time.sleep(1.0)
-            remaining = self._js(editor + """
+            remaining = self._js(editor + "const snippet = " + json.dumps(snippet, ensure_ascii=False) + ";" + r"""
                 if (!field) return ''
-                return (field.value ?? field.innerText).trim()
+                const raw = (field.value ?? field.innerText ?? '').replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim()
+                if (!raw) return ''
+                if (/^(说点什么|爱评论的人|发一条友善|留下你的)/.test(raw)) return ''
+                if (snippet && [...document.querySelectorAll('.comment-item,.comments-container,.list-container')]
+                    .some(c => (c.innerText || '').includes(snippet))) return ''
+                return raw
             """)
-            if remaining == "" or remaining.startswith("说点什么"):
+            last_remaining = str(remaining or "")
+            if last_remaining == "" or last_remaining.startswith(("说点什么", "爱评论的人", "发一条友善")):
                 cleared = True
                 break
         if not cleared:
-            raise RuntimeError("点击发送后输入框未清空，无法确认已成功提交")
+            raise RuntimeError(f"点击发送后输入框未清空（残留：{last_remaining[:20]}），无法确认已成功提交")
         self._guard()
 
     def _focus_xhs_window(self):
