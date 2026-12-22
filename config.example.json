@@ -100,12 +100,12 @@
   "outreach": {
     "enabled": true,
     "dry_run": false,
-    "channels": ["comment", "dm"],
+    "channels": ["comment"],
     "min_intent_level": "high",
     "max_comments_per_day": 8,
-    "max_dms_per_day": 5,
-    "min_interval_seconds": 90,
-    "max_interval_seconds": 210
+    "max_dms_per_day": 0,
+    "min_interval_seconds": 30,
+    "max_interval_seconds": 60
   },
   "storage": {
     "db_path": "data/xhs_leads.db",

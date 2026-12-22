@@ -99,7 +99,7 @@ class PipelineTests(unittest.TestCase):
         a, b = self.client.evaluate_notes_batch(self.notes[:2], BudgetState(30000, 1))
         sleep = Mock()
         with LeadStore(self.db) as store:
-            self.cfg["outreach"]["dry_run"] = True
+            self.cfg["outreach"].update(channels=["comment", "dm"], dry_run=True)
             executor = OutreachExecutor(self.cfg, store, self.vision, sleep)
             self.assertEqual([r.status for r in executor.execute(a)], ["dry_run"]*2)
             self.assertFalse(self.vision.comments or self.vision.dms)
@@ -152,6 +152,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(export_dir.name, "mock")
 
     def test_pipeline(self):
+        self.cfg["outreach"].update(channels=["comment", "dm"], max_dms_per_day=5)
         runner = LeadAgentRunner(self.cfg)
         first = runner.run()
         self.assertEqual((first["notes_scanned"], first["notes_prefiltered"], first["leads_found"]), (6, 4, 4))
