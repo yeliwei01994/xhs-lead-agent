@@ -259,6 +259,10 @@ class MacVisionProvider(VisionProvider):
 
     def _click(self, labels, fallback=False):
         blocks, path = self._guard(keep=True)
+        scale = self._image_scale(path) if self._work_left_ratio > 0 else None
+        cutoff = scale[0] * (self._work_left_ratio - 0.02) if scale else None
+        if cutoff is not None:
+            blocks = [b for b in blocks if b.x + b.w >= cutoff]
         matches = [b for b in blocks if b.text.strip() in labels and b.confidence >= .60]
         if not matches:
             matches = [b for b in blocks if any(lbl in b.text.strip() for lbl in labels) and b.confidence >= .60]
@@ -277,12 +281,13 @@ class MacVisionProvider(VisionProvider):
             if plan["action"] == "click":
                 blocks, _ = self._guard()
                 matches = [b for b in blocks if any(s in b.text for s in labels)
+                           and (cutoff is None or b.x + b.w >= cutoff)
                            and b.x <= plan["x"] <= b.x+b.w and b.y <= plan["y"] <= b.y+b.h]
         if not matches:
             Path(path).unlink(missing_ok=True)
             return False
         target = min(matches, key=lambda b: (len(b.text.strip()), b.y))
-        width, _, points = self._image_scale(path)
+        width, _, points = scale or self._image_scale(path)
         Path(path).unlink(missing_ok=True)
         self._click_point(*target.center(), width, points)
         return True

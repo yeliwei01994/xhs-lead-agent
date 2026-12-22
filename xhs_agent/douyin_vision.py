@@ -17,6 +17,50 @@ CARDS = 'a[href*="/video/"],a[href*="/note/"],a[href*="modal_id="]'
 COMMENTS = '[data-e2e="comment-item"],.comment-item'
 
 
+COMMENT_DOM = r"""
+    const visible = e => {
+        if (!e || e.closest('[hidden],[inert],[aria-hidden="true"]')) return false
+        const r = e.getBoundingClientRect()
+        if (!r.width || !r.height || r.right <= 0 || r.left >= innerWidth ||
+            r.bottom <= 0 || r.top >= innerHeight) return false
+        for (let n = e; n; n = n.parentElement) {
+            const style = getComputedStyle(n)
+            if (style.visibility !== 'visible' || style.opacity === '0') return false
+        }
+        const hit = document.elementFromPoint((Math.max(0,r.left)+Math.min(innerWidth,r.right))/2,
+            (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2)
+        return !!hit && e.contains(hit)
+    }
+    const right = e => {
+        const r = e.getBoundingClientRect()
+        return r.left + r.width/2 >= innerWidth*.5 && visible(e)
+    }
+    const excluded = e => e.closest('[role="search"],[role="searchbox"],[type="search"],[data-e2e*="search" i],[class*="search-input" i],[class*="searchInput" i],[class*="danmu" i],[class*="barrage" i],[class*="bullet" i],[class*="xg-controls" i],xg-controls') ||
+        /弹幕|搜索/.test([e.placeholder,e.ariaLabel,e.getAttribute('data-placeholder')].join(' '))
+    const bottom = e => e.getBoundingClientRect().bottom >= innerHeight*.55 && right(e) && !excluded(e)
+    const editSel = '.public-DraftEditor-content,[contenteditable]:not([contenteditable="false"]),textarea,[role="textbox"]'
+    const usable = e => e && !e.disabled && !e.readOnly && !e.matches('[aria-readonly=true],[aria-disabled=true]') &&
+        bottom(e) && !/弹幕/.test(e.getAttribute('title') || '') &&
+        (e.isContentEditable || e.matches('textarea,input,[role="textbox"]'))
+    const fields = [...document.querySelectorAll(editSel)].filter(usable)
+        .sort((a,b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
+    const active = document.activeElement
+    const focused = active && active !== document.body && active !== document.documentElement &&
+        (usable(active) ? active : [...active.querySelectorAll(editSel)].find(usable))
+    const field = focused || fields[0]
+    const tab = () => [...document.querySelectorAll('div,span,button,a,[role="tab"]')].find(e =>
+        /^评论(?:\s*[（(]?[\d.万千kKwW]+[）)]?)?$/.test(e.textContent.trim()) &&
+        e.getBoundingClientRect().top <= innerHeight*.3 && e.getBoundingClientRect().height <= 60 &&
+        right(e) && !excluded(e))
+    const hint = () => [...document.querySelectorAll('div,span,p')].find(e =>
+        /^(留下你的精彩评论|善语结善缘|说点什么)/.test(e.textContent.trim()) &&
+        e.getBoundingClientRect().height <= 100 && bottom(e))
+    const diagnostic = () => 'path=' + location.pathname.slice(0,80) + ' fields=' + fields.length +
+        ' active=' + active?.tagName + '.' + String(active?.className || '').slice(0,60).replace(/\s+/g,'.') +
+        ' tab=' + !!tab()
+"""
+
+
 class DouyinVisionProvider(MacVisionProvider):
     def __init__(self, config, fallback_planner=None, is_seen_fn=None):
         super().__init__(config, fallback_planner, is_seen_fn)
@@ -230,47 +274,37 @@ class DouyinVisionProvider(MacVisionProvider):
     def _expand_comments(self):
         self._check_focus()
         self._guard()
-        status = self._js(r"""
-            const inView = e => {
-                if (!e) return false
-                const s = getComputedStyle(e)
-                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false
-                const r = e.getBoundingClientRect()
-                return r.width > 10 && r.height > 10 && r.left >= 0 && r.right <= window.innerWidth + 10
-                    && r.top >= 0 && r.bottom <= window.innerHeight + 10
-            }
-            if (inView(document.querySelector('[data-e2e="comment-input"],.comment-input,.public-DraftEditor-content')))
-                return 'open'
-            const fireClick = el => {
-                for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'])
-                    el.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window}))
-            }
-            // On Douyin search/modal view, the right panel defaults to "TA的作品"; click the top-right "评论" tab.
-            const tabs = [...document.querySelectorAll('div,span,button,a,[role="tab"]')]
-                .filter(e => {
-                    if (!inView(e)) return false
-                    const txt = (e.innerText || '').trim()
-                    if (!/^评论(\s*[\d.万千kKwW]+)?$/.test(txt)) return false
-                    const r = e.getBoundingClientRect()
-                    return r.left >= window.innerWidth * 0.50 && r.top <= window.innerHeight * 0.25 && r.height <= 60
-                })
-                .sort((a, b) => a.getBoundingClientRect().height - b.getBoundingClientRect().height)
-            if (tabs.length) {
-                fireClick(tabs[0])
-                return 'clicked'
-            }
-            const icon = document.querySelector('[data-e2e="feed-comment-icon"],[aria-label="评论"]')
-            if (inView(icon)) {
-                fireClick(icon)
-                return 'clicked'
-            }
-            return 'missing'
-        """)
-        if status == "clicked":
-            time.sleep(1.0)
-        elif status == "missing":
-            if self._click(["评论"]):
-                time.sleep(1.0)
+        probe = COMMENT_DOM + r"""
+            return !!field || !!hint() ||
+                [...document.querySelectorAll('[data-e2e="comment-item"],.comment-item')].some(right)
+        """
+        if self._js(probe):
+            return True
+        for _ in range(2):
+            for action in ("tab", "icon", "ocr"):
+                self._check_focus()
+                if action == "ocr":
+                    clicked = self._click(["评论"])
+                else:
+                    target = ("tab()" if action == "tab" else
+                              """[...document.querySelectorAll('[data-e2e="feed-comment-icon"],[aria-label="评论"]')]
+                                  .find(e => right(e) && !excluded(e))""")
+                    clicked = self._js(COMMENT_DOM + "const el = " + target + ";" + r"""
+                        if (!el) return false
+                        const r = el.getBoundingClientRect()
+                        const opts = {bubbles:true, cancelable:true, view:window, pointerType:'mouse',
+                            clientX:r.left+r.width/2, clientY:r.top+r.height/2}
+                        for (const type of ['pointerdown','mousedown','pointerup','mouseup','click']) {
+                            const EventType = type.startsWith('pointer') ? PointerEvent : MouseEvent
+                            el.dispatchEvent(new EventType(type, opts))
+                        }
+                        return true
+                    """)
+                if clicked:
+                    time.sleep(0.8)
+                if self._js(probe):
+                    return True
+        return False
 
     def _read_note(self, nid, title, link, source):
         self._expand_comments()
@@ -357,14 +391,27 @@ class DouyinVisionProvider(MacVisionProvider):
                 ? activeEditor
                 : (candidates[0] || rightFields[0] || (fields.length === 1 ? fields[0] : null))
         """
-        if not message.strip() or not self._js(editor + r"""
+        if user is None:
+            editor = "const scope = " + json.dumps(scope) + ";" + COMMENT_DOM
+        if not message.strip():
+            raise RuntimeError("草稿为空")
+        if not self._js(editor + r"""
             if (!field) return false
             field.click()
             field.focus()
             return document.activeElement === field || field.contains(document.activeElement)
         """):
-            raise RuntimeError("无法确认输入框")
+            if user is not None:
+                raise RuntimeError("无法确认私信输入框")
+            detail = self._js(COMMENT_DOM + "return focused ? true : diagnostic()")
+            if detail is not True:
+                raise RuntimeError(f"无法确认输入框（{detail}）")
         time.sleep(0.4)
+        if user is None:
+            self._check_focus()
+            detail = self._js(COMMENT_DOM + "return focused ? true : diagnostic()")
+            if detail is not True:
+                raise RuntimeError(f"无法确认输入框（{detail}）")
         # Clear via keyboard (safe for React/Draft.js contenteditable editors).
         self._apple('tell application "System Events" to keystroke "a" using command down')
         self._apple('tell application "System Events" to key code 51')
@@ -373,17 +420,22 @@ class DouyinVisionProvider(MacVisionProvider):
         self._check_focus()
         self._apple('tell application "System Events" to keystroke "v" using command down')
         time.sleep(0.8)
+        editor += r"""
+            const draftText = () => (field.value ?? field.innerText ?? '').replace(/[\u200B\uFEFF]/g, '').trim()
+        """
         read = editor + r"""
-            const ok = field && (document.activeElement === field || field.contains(document.activeElement))
-            return ok ? (field.value ?? field.innerText).trim() : null
+            const ok = field && (document.activeElement === field || field.contains(document.activeElement) ||
+                (typeof focused !== "undefined" && focused === field))
+            return ok ? draftText() : null
         """
         verify()
         actual = self._js(read)
         if actual != message.strip():
             raise RuntimeError(f"输入框内容与待发草稿不一致（实际：{str(actual)[:20]}），已中止发送")
         result = self._js(editor + "const expected = " + json.dumps(message.strip()) + ";" + r"""
-            const ok = field && (document.activeElement === field || field.contains(document.activeElement))
-            if (!ok || (field.value ?? field.innerText).trim() !== expected) return 'invalid'
+            const ok = field && (document.activeElement === field || field.contains(document.activeElement) ||
+                (typeof focused !== "undefined" && focused === field))
+            if (!ok || draftText() !== expected) return 'invalid'
             const container = field.closest(scope)?.parentElement || field.closest('form') || field.parentElement
             if (!container) return 'missing'
             const direct = [...container.querySelectorAll('[data-e2e="comment-post"],[data-e2e="comment-post-button"],.send-btn')]
@@ -412,12 +464,17 @@ class DouyinVisionProvider(MacVisionProvider):
             self._check_focus()
             self._guard()
             remaining = self._js(editor + "const snippet = " + json.dumps(snippet, ensure_ascii=False) + ";" + r"""
+                if (!field && typeof hint !== 'undefined') {
+                    if (hint() || [...document.querySelectorAll('[data-e2e="comment-item"],.comment-item')]
+                        .some(c => right(c) && c.innerText.includes(snippet))) return ''
+                    return '未检测到编辑器或已发布评论'
+                }
                 if (!field) return ''
                 const raw = (field.value ?? field.innerText ?? '').replace(/[\u200B-\u200D\uFEFF\u00A0]/g, '').trim()
                 if (!raw) return ''
                 if (/^(善语结善缘|留下你的精彩评论|说点什么|发一条友善)/.test(raw)) return ''
                 if (snippet && [...document.querySelectorAll('[data-e2e="comment-item"],.comment-item')]
-                    .some(c => (c.innerText || '').includes(snippet))) return ''
+                    .some(c => visible(c) && (c.innerText || '').includes(snippet))) return ''
                 return raw
             """)
             last_remaining = "" if remaining is None else str(remaining)
@@ -428,26 +485,14 @@ class DouyinVisionProvider(MacVisionProvider):
 
     def _comment_in_current_view(self, lead, message):
         self._verify_note(lead)
-        self._expand_comments()
-        if not self._js(r"""
-            const inView = e => {
-                if (!e) return false
-                const s = getComputedStyle(e)
-                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false
-                if (e.closest('[class*="danmu"],[class*="barrage"],[class*="bullet"],xg-controls')) return false
-                if (/弹幕/.test(e.placeholder || e.getAttribute('aria-label') || e.innerText || '')) return false
-                const r = e.getBoundingClientRect()
-                return r.width > 10 && r.height > 10 && r.left >= window.innerWidth * 0.52 && r.top >= window.innerHeight * 0.55
-            }
-            const direct = [...document.querySelectorAll('.public-DraftEditor-content,[contenteditable]:not([contenteditable="false"]),textarea')]
-                .filter(inView)
-                .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left || b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
-            if (direct.length) {
-                direct[0].click()
-                direct[0].focus?.()
-                return document.activeElement === direct[0] || direct[0].contains(document.activeElement)
-            }
-            return false
+        if not self._expand_comments():
+            detail = self._js(COMMENT_DOM + "return diagnostic()")
+            raise RuntimeError(f"无法确认评论区已展开（{detail}）")
+        if not self._js(COMMENT_DOM + r"""
+            if (!field) return false
+            field.click()
+            field.focus()
+            return document.activeElement === field || field.contains(document.activeElement)
         """):
             self._click(["留下你的精彩评论吧", "留下你的精彩评论", "善语结善缘", "说点什么"])
         time.sleep(0.8)

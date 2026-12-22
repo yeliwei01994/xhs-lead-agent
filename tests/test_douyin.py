@@ -94,17 +94,56 @@ class DouyinTests(unittest.TestCase):
     def test_comment(self, sleep):
         v = self.prepare()
         # In-page comment when already on target video URL (no new tab).
-        v._js = Mock(side_effect=[False, True, True, "草稿", "clicked", ""])
+        v._js = Mock(side_effect=[True, True, True, True, "草稿", "clicked", ""])
         v.post_comment(self.lead, "草稿")
         v._run.assert_called_once_with("pbcopy", stdin="草稿")
         self.assertFalse(any("make new tab" in str(c) for c in v._apple.call_args_list))
         # Fallback to temporary tab when current page is not Douyin.
         v._url.side_effect = ["https://example.com/", self.lead.note_url, self.lead.note_url, self.lead.note_url, self.lead.note_url]
-        v._js = Mock(side_effect=[False, True, True, "错误"])
+        v._js = Mock(side_effect=[True, True, True, True, "错误"])
         with self.assertRaisesRegex(RuntimeError, "不一致"):
             v.post_comment(self.lead, "草稿")
         self.assertIn("close (tab id 42", v._apple.call_args.args[0])
-        self.assertEqual(v._js.call_count, 4)
+        self.assertEqual(v._js.call_count, 5)
+
+    def test_split_click(self):
+        v = self.v
+        v._work_left_ratio = .42
+        left = OCRBlock("评论", 100, 20, 40, 20)
+        right = OCRBlock("评论", 800, 100, 40, 20)
+        v._guard = Mock(return_value=([left, right], "mock.png"))
+        v._image_scale = Mock(return_value=(1000, 800, 500))
+        v._click_point = Mock()
+        with patch.object(Path, "unlink"):
+            self.assertTrue(v._click(["评论"]))
+            v._guard.return_value = ([left], "mock.png")
+            self.assertFalse(v._click(["评论"]))
+        v._click_point.assert_called_once_with(820, 110, 1000, 500)
+
+    def test_expand_rechecks_after_each_click(self):
+        v = self.prepare()
+        v._click.return_value = True
+        v._js = Mock(side_effect=[False, True, False, True, False, True])
+        self.assertTrue(v._expand_comments())
+        v._click.assert_called_once_with(["评论"])
+        self.assertIn("const el = tab()", v._js.call_args_list[1].args[0])
+        self.assertIn("feed-comment-icon", v._js.call_args_list[3].args[0])
+
+    def test_closed_panel_stops_before_keyboard(self):
+        v = self.prepare()
+        v._js = Mock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError, "评论区"):
+            v._comment_in_current_view(self.lead, "草稿")
+        self.assertEqual(v._click.call_count, 2)
+        v._apple.assert_not_called()
+
+    def test_missing_editor_diagnostic(self):
+        v = self.prepare()
+        v._js = Mock(side_effect=[False, "path=/video/2 fields=0 active=BODY. tab=true"])
+        with self.assertRaisesRegex(RuntimeError, "无法确认输入框.*path=/video/2 fields=0.*tab=true"):
+            v._compose(self.lead, "草稿")
+        v._apple.assert_not_called()
+        v._run.assert_not_called()
 
     def test_no_dm(self):
         v = self.prepare()
