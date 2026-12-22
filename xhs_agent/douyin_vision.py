@@ -37,6 +37,9 @@ class DouyinVisionProvider(MacVisionProvider):
     def _check_focus(self):
         front = self._apple('tell application "System Events" to get name of first application process whose frontmost is true')
         url = self._url()
+        if front == "Google Chrome" and url.startswith(("http://127.0.0.1:", "http://localhost:")):
+            self._focus_douyin_window()
+            url = self._url()
         lower_url = url.lower()
         if any(token in lower_url for token in ("login", "passport", "captcha", "verify", "sec-", "risk")):
             raise RiskPauseError("检测到登录或安全验证页面", "url_risk")
