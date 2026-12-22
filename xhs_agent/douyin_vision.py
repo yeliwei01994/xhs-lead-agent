@@ -331,19 +331,30 @@ class DouyinVisionProvider(MacVisionProvider):
             if user is None else '[data-e2e="chat-input"],.chat-input,.im-input,[class*="chatInput"],[class*="chat-input"]'
         )
         editor = "const scope = " + json.dumps(scope) + ";" + r"""
-            const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
+            const visible = e => {
+                if (!e) return false
+                const s = getComputedStyle(e)
+                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false
+                const r = e.getBoundingClientRect()
+                return r.width > 10 && r.height > 10 && r.left >= 0 && r.right <= window.innerWidth + 10
+                    && r.top >= 0 && r.bottom <= window.innerHeight + 10
+            }
             const isSearch = e => e.type === 'search' || e.getAttribute('role') === 'searchbox'
                 || !!e.closest('form[role="search"],[data-e2e="searchbar-input"],[class*="search-input"],[class*="searchInput"]')
                 || e.getBoundingClientRect().top < 90
-            const fields = [...document.querySelectorAll('textarea,[contenteditable="true"]')]
+            const editSel = 'textarea,input[type="text"],input:not([type]),[contenteditable]:not([contenteditable="false"]),[role="textbox"]'
+            const fields = [...document.querySelectorAll(editSel)]
                 .filter(e => visible(e) && !e.disabled && !e.readOnly && !isSearch(e))
             const active = document.activeElement
-            const activeEditor = active && (active.matches?.('textarea,[contenteditable="true"]')
-                ? active : active.closest?.('[contenteditable="true"]'))
+            const activeEditor = active && (active.matches?.(editSel)
+                ? active : active.closest?.('[contenteditable]:not([contenteditable="false"]),[role="textbox"]'))
             const candidates = fields.filter(e => e.matches?.(scope) || e.closest(scope))
+                .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
+            const rightFields = fields.filter(e => e.getBoundingClientRect().left >= window.innerWidth * 0.45)
+                .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
             const field = (activeEditor && visible(activeEditor) && !isSearch(activeEditor))
                 ? activeEditor
-                : (candidates.length ? candidates[0] : (fields.length === 1 ? fields[0] : null))
+                : (candidates[0] || rightFields[0] || (fields.length === 1 ? fields[0] : null))
         """
         if not message.strip() or not self._js(editor + r"""
             if (!field) return false
@@ -418,11 +429,35 @@ class DouyinVisionProvider(MacVisionProvider):
         self._verify_note(lead)
         self._expand_comments()
         if not self._js(r"""
-            const box = document.querySelector('[data-e2e="comment-input"],.comment-input,[class*="comment-input"],.public-DraftEditor-content')
-            if (box) { box.click(); box.focus?.(); return true }
+            const inView = e => {
+                if (!e) return false
+                const s = getComputedStyle(e)
+                if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false
+                const r = e.getBoundingClientRect()
+                return r.width > 10 && r.height > 10 && r.left >= window.innerWidth * 0.45 && r.top >= window.innerHeight * 0.55
+            }
+            const fireClick = el => {
+                for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'])
+                    el.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true, view: window}))
+                el.focus?.()
+            }
+            const direct = [...document.querySelectorAll('[data-e2e="comment-input"],.comment-input,[class*="comment-input"],.public-DraftEditor-content,[contenteditable]:not([contenteditable="false"]),textarea,input[type="text"]')]
+                .filter(inView)
+                .sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)
+            if (direct.length) {
+                fireClick(direct[0])
+                return true
+            }
+            const byText = [...document.querySelectorAll('div,span,p,input,textarea')]
+                .filter(e => inView(e) && /留下你的精彩评论|善语结善缘|说点什么/.test((e.innerText || e.placeholder || '').trim()))
+                .sort((a, b) => a.getBoundingClientRect().height - b.getBoundingClientRect().height)
+            if (byText.length) {
+                fireClick(byText[0])
+                return true
+            }
             return false
         """):
-            self._click(["善语结善缘", "留下你的精彩评论", "说点什么"])
+            self._click(["留下你的精彩评论吧", "留下你的精彩评论", "善语结善缘", "说点什么"])
         time.sleep(0.8)
         self._verify_note(lead)
         self._compose(lead, message)
