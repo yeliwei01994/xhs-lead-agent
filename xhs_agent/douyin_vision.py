@@ -332,7 +332,9 @@ class DouyinVisionProvider(MacVisionProvider):
         )
         editor = "const scope = " + json.dumps(scope) + ";" + r"""
             const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'
-            const isSearch = e => !!e.closest('form[role="search"],[class*="search"],[role="searchbox"]')
+            const isSearch = e => e.type === 'search' || e.getAttribute('role') === 'searchbox'
+                || !!e.closest('form[role="search"],[data-e2e="searchbar-input"],[class*="search-input"],[class*="searchInput"]')
+                || e.getBoundingClientRect().top < 90
             const fields = [...document.querySelectorAll('textarea,[contenteditable="true"]')]
                 .filter(e => visible(e) && !e.disabled && !e.readOnly && !isSearch(e))
             const active = document.activeElement
