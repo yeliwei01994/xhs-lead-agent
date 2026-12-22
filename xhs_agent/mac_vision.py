@@ -131,22 +131,58 @@ class MacVisionProvider(VisionProvider):
             if int(active) != self._tab_id:
                 raise RuntimeError("临时标签页已切换，已中止操作")
 
-    def _open(self, url):
-        if not url.startswith("https://www.xiaohongshu.com/"):
+    def _open_platform_url(self, url, base_url):
+        if not url.startswith(base_url):
             raise ValueError("无效笔记链接")
-        self._apple(
-            'tell application "Google Chrome"\n'
-            '  activate\n'
-            '  if (count of windows) = 0 then make new window\n'
-            'end tell'
-        )
-        time.sleep(0.6)
-        target = f"tab id {self._tab_id}" if self._tab_id is not None else "active tab"
-        self._apple(f'tell application "Google Chrome" to set URL of {target} of front window to '
-                    + json.dumps(url, ensure_ascii=False))
+        if self._tab_id is not None:
+            self._apple(
+                'tell application "Google Chrome"\n'
+                '  activate\n'
+                '  if (count of windows) = 0 then make new window\n'
+                'end tell'
+            )
+            time.sleep(0.6)
+            self._apple(f'tell application "Google Chrome" to set URL of tab id {self._tab_id} of front window to '
+                        + json.dumps(url, ensure_ascii=False))
+        else:
+            # Never overwrite the local dashboard (127.0.0.1 / localhost) or unrelated tabs:
+            # reuse an existing platform tab (even in another window for side-by-side viewing) or open a new tab.
+            self._apple(
+                'tell application "Google Chrome"\n'
+                '  activate\n'
+                '  if (count of windows) = 0 then make new window\n'
+                f'  set targetBase to {json.dumps(base_url, ensure_ascii=False)}\n'
+                f'  set targetUrl to {json.dumps(url, ensure_ascii=False)}\n'
+                '  set foundTab to false\n'
+                '  repeat with w in windows\n'
+                '    set tabIdx to 0\n'
+                '    repeat with t in tabs of w\n'
+                '      set tabIdx to tabIdx + 1\n'
+                '      if (URL of t as text) starts with targetBase then\n'
+                '        set index of w to 1\n'
+                '        set active tab index of w to tabIdx\n'
+                '        set URL of t to targetUrl\n'
+                '        set foundTab to true\n'
+                '        exit repeat\n'
+                '      end if\n'
+                '    end repeat\n'
+                '    if foundTab then exit repeat\n'
+                '  end repeat\n'
+                '  if not foundTab then\n'
+                '    tell front window\n'
+                '      set t to make new tab at end of tabs\n'
+                '      set active tab index to count of tabs\n'
+                '      set URL of t to targetUrl\n'
+                '    end tell\n'
+                '  end if\n'
+                'end tell'
+            )
         time.sleep(random.uniform(*self.cfg["note_dwell_range_sec"]))
         self._check_focus()
         self._guard()
+
+    def _open(self, url):
+        self._open_platform_url(url, "https://www.xiaohongshu.com/")
 
     def _image_scale(self, path):
         info = self._run("sips", "-g", "pixelWidth", "-g", "pixelHeight", path)

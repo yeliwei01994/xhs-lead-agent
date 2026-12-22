@@ -49,21 +49,7 @@ class DouyinVisionProvider(MacVisionProvider):
                 raise RuntimeError("临时标签页已切换，已中止操作")
 
     def _open(self, url):
-        if not url.startswith(BASE):
-            raise ValueError("无效笔记链接")
-        self._apple(
-            'tell application "Google Chrome"\n'
-            '  activate\n'
-            '  if (count of windows) = 0 then make new window\n'
-            'end tell'
-        )
-        time.sleep(0.6)
-        target = f"tab id {self._tab_id}" if self._tab_id is not None else "active tab"
-        self._apple(f'tell application "Google Chrome" to set URL of {target} of front window to '
-                    + json.dumps(url, ensure_ascii=False))
-        time.sleep(random.uniform(*self.cfg["note_dwell_range_sec"]))
-        self._check_focus()
-        self._guard()
+        self._open_platform_url(url, BASE)
 
     @contextmanager
     def _temporary_tab(self, url):
